@@ -40,7 +40,8 @@ try:
         QToolBar, QHeaderView, QDialogButtonBox, QAbstractItemView,
         QSizePolicy, QMenu, QColorDialog, QInputDialog, QSlider, QSizeGrip,
         QStyledItemDelegate, QStyle, QStyleOptionSlider, QStyleOptionViewItem,
-        QTabWidget, QScrollArea, QFrame, QTextEdit, QMenuBar)
+        QTabWidget, QScrollArea, QFrame, QTextEdit, QMenuBar,
+        QAbstractItemDelegate, QKeySequenceEdit)
 except Exception:
     log_exc()
     try: print("Import failed. See", LOG, file=sys.stderr)
@@ -74,6 +75,23 @@ class JumpSlider(QSlider):
 # ============================================================
 # CONFIG
 # ============================================================
+DEFAULT_SHORTCUTS = {
+    "add_row":          "Ctrl+N",
+    "insert_row_above": "Ctrl+Shift+B",
+    "insert_row_below": "Ctrl+B",
+    "duplicate_row":    "Ctrl+D",
+    "delete_row":       "Ctrl+Shift+K",
+    "undo":             "Ctrl+Z",
+    "redo":             "Ctrl+Y",
+    "find":             "Ctrl+F",
+    "settings":         "Ctrl+,",
+    "zoom_in":          "Ctrl+=",
+    "zoom_out":         "Ctrl+-",
+    "zoom_reset":       "Ctrl+0",
+    "open_file":        "Ctrl+O",
+    "save_file":        "Ctrl+S",
+}
+
 CONFIG = {
     "file_path": str(HERE / "Sample_Thoughts.xlsx"),
     "font_family": "Segoe UI",
@@ -94,7 +112,10 @@ CONFIG = {
     "min_col_width": 70,
     "window_width": 1400,
     "window_height": 900,
-    "delete_row_shortcut": "Ctrl+Shift+Delete",
+    "delete_row_shortcut": "Ctrl+Shift+K",
+    "shortcuts": copy.deepcopy(DEFAULT_SHORTCUTS),
+    "cell_newline_key": "Shift+Enter",   # "Shift+Enter" | "Alt+Enter"
+    "enter_appends_row": True,           # pressing Enter on last row appends a new row
     "show_row_numbers": True,
     "show_col_letters": True,
     "show_gridlines": True,
@@ -752,6 +773,7 @@ class SettingsDialog(QDialog):
         self._build_table_tab()
         self._build_selection_tab()
         self._build_behavior_tab()
+        self._build_shortcuts_tab()
         self._build_advanced_tab()
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -1114,7 +1136,76 @@ class SettingsDialog(QDialog):
                     self.confirm_exit_unsaved)
 
     # ================================================================
-    # TAB 5 — Advanced
+    # TAB 5 — Shortcuts
+    # ================================================================
+    def _build_shortcuts_tab(self):
+        cfg = self._cfg
+        form = self._add_tab("Shortcuts")
+
+        self._section(form, "Cell Editor Keys")
+
+        self.cell_newline_key = QComboBox()
+        self.cell_newline_key.addItems(["Shift+Enter", "Alt+Enter"])
+        self.cell_newline_key.setCurrentText(
+            cfg.get("cell_newline_key", "Shift+Enter"))
+        self.cell_newline_key.setToolTip(
+            "Enter confirms your edit and moves down.\n"
+            "This key inserts a new line inside the cell.")
+        form.addRow("New line inside cell:", self.cell_newline_key)
+
+        self.enter_appends_row = QCheckBox()
+        self.enter_appends_row.setChecked(
+            cfg.get("enter_appends_row", True))
+        self.enter_appends_row.setToolTip(
+            "When pressing Enter on the last row, automatically add a new row below.")
+        form.addRow("Enter on last row adds row:", self.enter_appends_row)
+
+        self._section(form, "Row & Editing Shortcuts")
+
+        saved_sc = copy.deepcopy(DEFAULT_SHORTCUTS)
+        saved_sc.update(cfg.get("shortcuts", {}) or {})
+        self._shortcut_edits = {}
+
+        labels = [
+            ("add_row",          "Add row at end:"),
+            ("insert_row_above", "Insert row above:"),
+            ("insert_row_below", "Insert row below:"),
+            ("duplicate_row",    "Duplicate row(s):"),
+            ("delete_row",       "Delete row(s):"),
+            ("undo",             "Undo:"),
+            ("redo",             "Redo:"),
+            ("find",             "Search / Find:"),
+            ("settings",         "Open Settings:"),
+            ("zoom_in",          "Zoom in:"),
+            ("zoom_out",         "Zoom out:"),
+            ("zoom_reset",       "Reset zoom:"),
+            ("open_file",        "Open file:"),
+            ("save_file",        "Save file:"),
+        ]
+
+        for key, label in labels:
+            kse = QKeySequenceEdit(QKeySequence(saved_sc.get(key, "")))
+            clear_btn = QPushButton("Clear")
+            clear_btn.setStyleSheet("padding: 5px 12px;")
+            clear_btn.setMinimumWidth(78)
+            clear_btn.clicked.connect(lambda checked=False, e=kse: e.clear())
+            def_btn = QPushButton("Default")
+            def_btn.setStyleSheet("padding: 5px 12px;")
+            def_btn.setMinimumWidth(92)
+            def_btn.clicked.connect(
+                lambda checked=False, e=kse, k=key: e.setKeySequence(
+                    QKeySequence(DEFAULT_SHORTCUTS[k])))
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(kse, 1)
+            row.addWidget(clear_btn)
+            row.addWidget(def_btn)
+            form.addRow(label, row)
+            self._shortcut_edits[key] = kse
+
+    # ================================================================
+    # TAB 6 — Advanced
     # ================================================================
     def _build_advanced_tab(self):
         cfg = self._cfg
@@ -1204,6 +1295,14 @@ class SettingsDialog(QDialog):
             "select_border_width": self.select_border_width.value(),
             "row_header_match_row": self.row_header_match.isChecked(),
             "row_header_text_color": self.row_header_text.text().strip(),
+            # Shortcuts & Cell Editor
+            "cell_newline_key": self.cell_newline_key.currentText(),
+            "enter_appends_row": self.enter_appends_row.isChecked(),
+            "shortcuts": {
+                k: ed.keySequence().toString(QKeySequence.PortableText)
+                for k, ed in self._shortcut_edits.items()
+            },
+            "delete_row_shortcut": self._shortcut_edits["delete_row"].keySequence().toString(QKeySequence.PortableText),
             # Behavior
             "edit_trigger": self.edit_trigger.currentText(),
             "confirm_delete": self.confirm_delete.isChecked(),
@@ -1283,36 +1382,66 @@ class GridDelegate(QStyledItemDelegate):
     colors), selection fill, text, alignment etc. exactly as QTableView
     normally would."""
 
-    def __init__(self, get_grid_cfg, get_sel_cfg, get_wrap_cfg=None):
+    def __init__(self, get_grid_cfg, get_sel_cfg, get_wrap_cfg=None,
+                 get_newline_key=None, on_enter_commit=None):
         super().__init__()
         self._get_grid_cfg = get_grid_cfg
         self._get_sel_cfg = get_sel_cfg
         self._get_wrap_cfg = get_wrap_cfg
+        self._get_newline_key = get_newline_key
+        self._on_enter_commit = on_enter_commit
+        self._editing_index = QModelIndex()
 
     def createEditor(self, parent, option, index):
+        self._editing_index = index
         editor = QTextEdit(parent)
         editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         return editor
 
     def setEditorData(self, editor, index):
+        self._editing_index = index
         text = index.model().data(index, Qt.EditRole)
         editor.setPlainText(str(text) if text else "")
+        cursor = editor.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        editor.setTextCursor(cursor)
 
     def setModelData(self, editor, model, index):
         model.setData(index, editor.toPlainText(), Qt.EditRole)
 
     def eventFilter(self, editor, event):
         if event.type() == QEvent.KeyPress:
-            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-                if event.modifiers() & Qt.ShiftModifier:
+            key = event.key()
+            mods = event.modifiers()
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                nl_mode = "Shift+Enter"
+                if self._get_newline_key:
+                    try:
+                        nl_mode = self._get_newline_key() or "Shift+Enter"
+                    except Exception:
+                        nl_mode = "Shift+Enter"
+                want_alt = (nl_mode == "Alt+Enter")
+                is_newline = bool(mods & Qt.AltModifier) if want_alt else bool(mods & Qt.ShiftModifier)
+                if is_newline:
                     event.accept()
                     editor.insertPlainText("\n")
                     return True
-                else:
+                elif not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)):
+                    cur_idx = self._editing_index
                     self.commitData.emit(editor)
                     self.closeEditor.emit(editor, QAbstractItemDelegate.NoHint)
+                    if self._on_enter_commit and cur_idx.isValid():
+                        QTimer.singleShot(0, lambda idx=cur_idx: self._on_enter_commit(idx))
                     return True
+            if key == Qt.Key_Tab and not (mods & Qt.ControlModifier):
+                self.commitData.emit(editor)
+                self.closeEditor.emit(
+                    editor,
+                    QAbstractItemDelegate.EditPreviousItem if (mods & Qt.ShiftModifier)
+                    else QAbstractItemDelegate.EditNextItem
+                )
+                return True
         return super().eventFilter(editor, event)
 
     def sizeHint(self, option, index):
@@ -1912,7 +2041,9 @@ class ExcelViewer(QMainWindow):
         self.frozen_view.setShowGrid(False)
         self._grid_delegate = GridDelegate(
             self._grid_cfg, self._sel_cfg,
-            lambda: self.config.get("wrap_text", False))
+            lambda: self.config.get("wrap_text", False),
+            lambda: self.config.get("cell_newline_key", "Shift+Enter"),
+            self._on_cell_enter_commit)
         self.view.setItemDelegate(self._grid_delegate)
         self.frozen_view.setItemDelegate(self._grid_delegate)
 
@@ -1925,12 +2056,15 @@ class ExcelViewer(QMainWindow):
         self.search.installEventFilter(self)
 
     def _build_menu(self):
+        self._menu_actions = {}
         m = self.menuBar()
         f = m.addMenu("&File")
-        a = QAction("Open…", self); a.setShortcut("Ctrl+O")
+        a = QAction("Open…", self)
         a.triggered.connect(self._open_dialog); f.addAction(a)
-        a = QAction("Save", self); a.setShortcut("Ctrl+S")
+        self._menu_actions["open_file"] = a
+        a = QAction("Save", self)
         a.triggered.connect(self._save_file); f.addAction(a)
+        self._menu_actions["save_file"] = a
         a = QAction("Reload from disk", self)
         a.triggered.connect(self._reload_file); f.addAction(a)
         f.addSeparator()
@@ -1938,10 +2072,12 @@ class ExcelViewer(QMainWindow):
         a.triggered.connect(self.close); f.addAction(a)
 
         e = m.addMenu("&Edit")
-        a = QAction("Undo", self); a.setShortcut("Ctrl+Z")
+        a = QAction("Undo", self)
         a.triggered.connect(self.undo); e.addAction(a)
-        a = QAction("Redo", self); a.setShortcut("Ctrl+Y")
+        self._menu_actions["undo"] = a
+        a = QAction("Redo", self)
         a.triggered.connect(self.redo); e.addAction(a)
+        self._menu_actions["redo"] = a
         e.addSeparator()
         a = QAction("Copy", self); a.setShortcut("Ctrl+C")
         a.triggered.connect(self._on_copy); e.addAction(a)
@@ -1950,14 +2086,21 @@ class ExcelViewer(QMainWindow):
         a = QAction("Paste", self); a.setShortcut("Ctrl+V")
         a.triggered.connect(self._on_paste); e.addAction(a)
         e.addSeparator()
-        a = QAction("Add Row", self); a.setShortcut("Ctrl+N")
+        a = QAction("Add Row", self)
         a.triggered.connect(self._add_row); e.addAction(a)
+        self._menu_actions["add_row"] = a
         a = QAction("Insert Row Above", self)
         a.triggered.connect(self._insert_row); e.addAction(a)
+        self._menu_actions["insert_row_above"] = a
+        a = QAction("Insert Row Below", self)
+        a.triggered.connect(self._insert_row_below); e.addAction(a)
+        self._menu_actions["insert_row_below"] = a
         a = QAction("Duplicate Row", self)
         a.triggered.connect(self._duplicate_row); e.addAction(a)
-        a = QAction("Delete Row", self); a.setShortcut("Ctrl+Shift+Delete")
+        self._menu_actions["duplicate_row"] = a
+        a = QAction("Delete Row", self)
         a.triggered.connect(self._delete_row); e.addAction(a)
+        self._menu_actions["delete_row"] = a
 
         v = m.addMenu("&View")
 
@@ -2014,34 +2157,99 @@ class ExcelViewer(QMainWindow):
         sort_menu.addAction(a)
 
         v.addSeparator()
-        a = QAction("Zoom In", self); a.setShortcut("Ctrl+=")
+        a = QAction("Zoom In", self)
         a.triggered.connect(self.zoom_in); v.addAction(a)
-        a = QAction("Zoom Out", self); a.setShortcut("Ctrl+-")
+        self._menu_actions["zoom_in"] = a
+        a = QAction("Zoom Out", self)
         a.triggered.connect(self.zoom_out); v.addAction(a)
-        a = QAction("Reset Zoom", self); a.setShortcut("Ctrl+0")
+        self._menu_actions["zoom_out"] = a
+        a = QAction("Reset Zoom", self)
         a.triggered.connect(self.zoom_reset); v.addAction(a)
+        self._menu_actions["zoom_reset"] = a
         v.addSeparator()
         a = QAction("Cycle Row Coloring", self)
         a.triggered.connect(self._cycle_row_coloring); v.addAction(a)
         a = QAction("Settings…", self)
         a.triggered.connect(self._open_settings); v.addAction(a)
+        self._menu_actions["settings"] = a
 
     def _bind_shortcuts(self):
-        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._toggle_search)
-        QShortcut(QKeySequence("Ctrl+,"), self, activated=self._open_settings)
-        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self.undo)
-        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.redo)
-        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self.redo)
-        QShortcut(QKeySequence(self.config.get("delete_row_shortcut",
-                                               "Ctrl+Shift+Delete")),
-                  self, activated=self._delete_row)
-        QShortcut(QKeySequence("Ctrl+="), self, activated=self.zoom_in)
-        QShortcut(QKeySequence("Ctrl++"), self, activated=self.zoom_in)
-        QShortcut(QKeySequence("Ctrl+Shift+="), self, activated=self.zoom_in)
-        QShortcut(QKeySequence("Ctrl+-"), self, activated=self.zoom_out)
-        QShortcut(QKeySequence("Ctrl+0"), self, activated=self.zoom_reset)
-        QShortcut(QKeySequence("Ctrl+Home"), self, activated=self._go_first_cell)
-        QShortcut(QKeySequence("Ctrl+End"), self, activated=self._go_last_cell)
+        self._shortcuts = []
+        self._apply_shortcuts()
+
+    def _apply_shortcuts(self):
+        for sc in getattr(self, "_shortcuts", []):
+            try:
+                sc.setEnabled(False)
+                sc.deleteLater()
+            except Exception:
+                pass
+        self._shortcuts = []
+
+        sc_map = copy.deepcopy(DEFAULT_SHORTCUTS)
+        sc_map.update(self.config.get("shortcuts", {}) or {})
+        if not self.config.get("shortcuts") and self.config.get("delete_row_shortcut"):
+            sc_map["delete_row"] = self.config["delete_row_shortcut"]
+
+        # Sync menu action shortcut hints without creating duplicate QAction shortcuts
+        for k, act in getattr(self, "_menu_actions", {}).items():
+            seq_str = sc_map.get(k, "")
+            act.setShortcut(QKeySequence(seq_str) if seq_str else QKeySequence())
+            act.setShortcutContext(Qt.WindowShortcut)
+
+        handlers = {
+            "add_row":          self._add_row,
+            "insert_row_above": self._insert_row,
+            "insert_row_below": self._insert_row_below,
+            "duplicate_row":    self._duplicate_row,
+            "delete_row":       self._delete_row,
+            "find":             self._toggle_search,
+            "settings":         self._open_settings,
+            "zoom_in":          self.zoom_in,
+            "zoom_out":         self.zoom_out,
+            "zoom_reset":       self.zoom_reset,
+            "open_file":        self._open_dialog,
+            "save_file":        self._save_file,
+        }
+        # Actions already bound on menu QActions don't need duplicate QShortcuts;
+        # only bind standalone QShortcuts for actions NOT in _menu_actions, plus
+        # secondary aliases that never collide.
+        for k, fn in handlers.items():
+            if k in getattr(self, "_menu_actions", {}):
+                continue
+            seq_str = (sc_map.get(k) or "").strip()
+            if seq_str:
+                sc = QShortcut(QKeySequence(seq_str), self)
+                sc.setContext(Qt.WindowShortcut)
+                sc.activated.connect(fn)
+                self._shortcuts.append(sc)
+
+        used = {s.strip().lower() for s in sc_map.values() if s}
+        extra_aliases = [
+            ("Ctrl+Shift+Z", self.redo),
+            ("Ctrl++",       self.zoom_in),
+            ("Ctrl+Shift+=", self.zoom_in),
+            ("Ctrl+Num++",   self.zoom_in),
+            ("Ctrl+Num+-",   self.zoom_out),
+            ("Ctrl+Home",    self._go_first_cell),
+            ("Ctrl+End",     self._go_last_cell),
+        ]
+        for alias_seq, fn in extra_aliases:
+            if alias_seq.lower() not in used:
+                sc = QShortcut(QKeySequence(alias_seq), self)
+                sc.setContext(Qt.WindowShortcut)
+                sc.activated.connect(fn)
+                self._shortcuts.append(sc)
+
+        # Refresh toolbar button tooltips with active shortcuts
+        if hasattr(self, "add_btn"):
+            self.add_btn.setToolTip(f"Add Row ({sc_map.get('add_row', '')})")
+            self.ins_btn.setToolTip(
+                f"Insert Row Above ({sc_map.get('insert_row_above', '')}) · "
+                f"Below ({sc_map.get('insert_row_below', '')})"
+            )
+            self.dup_btn.setToolTip(f"Duplicate Row ({sc_map.get('duplicate_row', '')})")
+            self.del_btn.setToolTip(f"Delete Row ({sc_map.get('delete_row', '')})")
 
     def eventFilter(self, obj, ev):
         # Resolve widget refs safely — eventFilter can be called before
@@ -2082,6 +2290,15 @@ class ExcelViewer(QMainWindow):
                         if pos.x() > last_col_rect.right():
                             self._add_col_at_end()
                             return True
+
+            if ev.type() == QEvent.Wheel and (ev.modifiers() & Qt.ControlModifier):
+                delta = ev.angleDelta().y()
+                if delta > 0:
+                    self.zoom_in()
+                elif delta < 0:
+                    self.zoom_out()
+                ev.accept()
+                return True
 
             if ev.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
                 mods = ev.modifiers(); key = ev.key()
@@ -3584,6 +3801,26 @@ class ExcelViewer(QMainWindow):
         proxy = self.view.model()
         if proxy: proxy.sourceModel().add_row(); self._update_status()
 
+    def _on_cell_enter_commit(self, proxy_index):
+        proxy = self.view.model()
+        if not proxy or not proxy_index.isValid():
+            return
+        r = proxy_index.row()
+        c = proxy_index.column()
+        if r + 1 < proxy.rowCount():
+            nxt = proxy.index(r + 1, c)
+            self.view.setCurrentIndex(nxt)
+            self.view.scrollTo(nxt)
+        elif self.config.get("enter_appends_row", True):
+            m = proxy.sourceModel()
+            m.add_row()
+            self._apply_wrap()
+            self._update_status()
+            nxt = proxy.index(proxy.rowCount() - 1, c)
+            if nxt.isValid():
+                self.view.setCurrentIndex(nxt)
+                self.view.scrollTo(nxt)
+
     def _insert_row(self):
         proxy = self.view.model()
         if not proxy:
@@ -3594,6 +3831,21 @@ class ExcelViewer(QMainWindow):
             m.add_row()
         else:
             at = rows[0]
+            for _ in range(len(rows)):
+                m.add_row(at=at)
+        self._apply_wrap()
+        self._update_status()
+
+    def _insert_row_below(self):
+        proxy = self.view.model()
+        if not proxy:
+            return
+        rows = self._selected_source_rows()
+        m = proxy.sourceModel()
+        if not rows:
+            m.add_row()
+        else:
+            at = rows[-1] + 1
             for _ in range(len(rows)):
                 m.add_row(at=at)
         self._apply_wrap()
@@ -3979,7 +4231,7 @@ class ExcelViewer(QMainWindow):
         self._restore(snap)
         self.mark_dirty()
         self._rebuild_tabbar()
-        self._apply_row_height(); self._apply_column_visibility()
+        self._apply_row_height(); self._apply_wrap(); self._apply_column_visibility()
         self._toast.show_msg("Undone", color="#555")
 
     def redo(self):
@@ -3990,7 +4242,7 @@ class ExcelViewer(QMainWindow):
         self._restore(snap)
         self.mark_dirty()
         self._rebuild_tabbar()
-        self._apply_row_height(); self._apply_column_visibility()
+        self._apply_row_height(); self._apply_wrap(); self._apply_column_visibility()
         self._toast.show_msg("Redone", color="#555")
 
     # ---------------------------------------------------------- settings
@@ -4021,6 +4273,7 @@ class ExcelViewer(QMainWindow):
                 self._act_show_statusbar.setChecked(
                     self.config.get("show_statusbar", True))
                 self._act_show_statusbar.blockSignals(False)
+            self._apply_shortcuts()
             self._apply_theme()
             self._apply_row_height()
             self._apply_wrap()
@@ -4051,6 +4304,7 @@ class ExcelViewer(QMainWindow):
         self.config.update(copy.deepcopy(CONFIG))
         save_config(self.config)
         # Re-apply everything the config affects
+        self._apply_shortcuts()
         self._apply_theme()
         self._apply_row_height()
         self._apply_wrap()
