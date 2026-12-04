@@ -29,10 +29,12 @@ try:
     import openpyxl
     from openpyxl.utils import get_column_letter, column_index_from_string
     from PySide6.QtCore import (Qt, QAbstractTableModel, QModelIndex,
-                                QSortFilterProxyModel, QTimer, QEvent, QRect)
+                                QSortFilterProxyModel, QTimer, QEvent, QRect,
+                                QByteArray, QSize)
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
-                                   QFontDatabase, QAction, QPen, QPainter,
-                                   QPainterPath, QIcon, QPalette, QFontMetrics)
+                               QFontDatabase, QAction, QPen, QPainter,
+                               QPainterPath, QIcon, QPalette, QFontMetrics, QPixmap)
+    from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QTableView, QTabBar, QWidget, QVBoxLayout,
         QHBoxLayout, QLineEdit, QPushButton, QLabel, QStatusBar, QMessageBox,
@@ -41,7 +43,7 @@ try:
         QSizePolicy, QMenu, QColorDialog, QInputDialog, QSlider, QSizeGrip,
         QStyledItemDelegate, QStyle, QStyleOptionSlider, QStyleOptionViewItem,
         QTabWidget, QScrollArea, QFrame, QTextEdit, QMenuBar,
-        QAbstractItemDelegate, QKeySequenceEdit)
+        QAbstractItemDelegate, QKeySequenceEdit, QToolButton, QAbstractButton)
 except Exception:
     log_exc()
     try: print("Import failed. See", LOG, file=sys.stderr)
@@ -274,6 +276,84 @@ ROW_PALETTES = {
         ["#ffffff", "#f4f4f5", "#e4e4e7", "#fafafa"],
     ),
 }
+
+
+LUCIDE_ICONS = {
+    "open": (
+        '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>'
+    ),
+    "save": (
+        '<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/>'
+        '<path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/>'
+    ),
+    "row_add": (
+        '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M21 9H3"/>'
+        '<path d="M12 12v6"/><path d="M9 15h6"/>'
+    ),
+    "duplicate": (
+        '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+        '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
+    ),
+    "trash": (
+        '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>'
+        '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>'
+        '<line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>'
+    ),
+    "col_add": (
+        '<rect width="6" height="16" x="3" y="4" rx="1.5"/>'
+        '<path d="M13 12h8"/><path d="M17 8v8"/>'
+    ),
+    "col_del": (
+        '<rect width="6" height="16" x="3" y="4" rx="1.5"/>'
+        '<path d="M13 12h8"/>'
+    ),
+    "chevron_down": (
+        '<path d="m6 9 6 6 6-6"/>'
+    ),
+    "undo": (
+        '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>'
+    ),
+    "redo": (
+        '<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/>'
+    ),
+    "wrap": (
+        '<line x1="3" x2="21" y1="6" y2="6"/>'
+        '<path d="M3 12h15a3 3 0 1 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/>'
+        '<line x1="3" x2="10" y1="18" y2="18"/>'
+    ),
+    "search": (
+        '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>'
+    ),
+    "palette": (
+        '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/>'
+        '<circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/>'
+        '<circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/>'
+        '<circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/>'
+        '<path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>'
+    ),
+    "settings": (
+        '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>'
+        '<circle cx="12" cy="12" r="3"/>'
+    ),
+}
+
+
+def make_lucide_icon(name, color="#e6e8eb", size=14):
+    body = LUCIDE_ICONS.get(name, "")
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+        f'viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+        f'{body}</svg>'
+    ).encode("utf-8")
+    renderer = QSvgRenderer(QByteArray(svg))
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing)
+    renderer.render(painter)
+    painter.end()
+    return QIcon(pm)
 
 
 def _rgba(hex_color, alpha):
@@ -1832,29 +1912,140 @@ class ExcelViewer(QMainWindow):
         m.setContextMenuPolicy(Qt.CustomContextMenu)
         m.customContextMenuRequested.connect(self._global_context_menu)
 
-        # --- Toolbar (Ribbon) ---
+        # --- Toolbar (Ribbon — Style A: Compact Pill Ribbon) ---
         tb = QToolBar(); tb.setMovable(False)
+        tb.setObjectName("ribbonBar")
         self._toolbar = tb
         self.addToolBar(tb)
         tb.setContextMenuPolicy(Qt.CustomContextMenu)
         tb.customContextMenuRequested.connect(self._global_context_menu)
-        
-        self.open_btn = QPushButton("📂 Open")
-        self.save_btn = QPushButton("💾 Save")
-        self.add_btn  = QPushButton("＋ Add Row")
-        self.ins_btn  = QPushButton("⤵ Insert Row")
-        self.dup_btn  = QPushButton("⧉ Duplicate")
-        self.del_btn  = QPushButton("🗑 Delete Row")
-        self.color_btn = QPushButton("🎨 Colors")
-        self.settings_btn = QPushButton("⚙ Settings")
-        for b in (self.open_btn, self.save_btn, self.add_btn, self.ins_btn,
-                  self.dup_btn, self.del_btn, self.color_btn, self.settings_btn):
-            b.setCursor(Qt.PointingHandCursor)
-        tb.addWidget(self.open_btn); tb.addWidget(self.save_btn); tb.addSeparator()
-        tb.addWidget(self.add_btn); tb.addWidget(self.ins_btn)
-        tb.addWidget(self.dup_btn); tb.addWidget(self.del_btn); tb.addSeparator()
-        tb.addWidget(self.color_btn)
-        tb.addWidget(self.settings_btn)
+
+        def _attach_centered_content(btn, label, icon_key, right_pad=0):
+            lay = QHBoxLayout(btn)
+            lay.setContentsMargins(10 if label else 0, 0, (10 + right_pad) if label else 0, 0)
+            lay.setSpacing(6 if (label and icon_key) else 0)
+            lay.setAlignment(Qt.AlignCenter)
+            if icon_key:
+                ic_lbl = QLabel()
+                ic_lbl.setObjectName("ribbonIconLbl")
+                ic_lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+                ic_lbl.setAlignment(Qt.AlignCenter)
+                btn.setProperty("lucide_icon", icon_key)
+                btn._icon_lbl = ic_lbl
+                lay.addWidget(ic_lbl, 0, Qt.AlignVCenter)
+            if label:
+                tx_lbl = QLabel(label)
+                tx_lbl.setObjectName("ribbonTextLbl")
+                tx_lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+                tx_lbl.setAlignment(Qt.AlignCenter)
+                btn._text_lbl = tx_lbl
+                lay.addWidget(tx_lbl, 0, Qt.AlignVCenter)
+
+        def _make_pill_btn(label, icon_key=None, checkable=False):
+            btn = QToolButton()
+            btn.setObjectName("ribbonIconOnlyBtn" if (not label and icon_key) else "ribbonBtn")
+            btn.setCheckable(checkable)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            _attach_centered_content(btn, label, icon_key, right_pad=0)
+            if label:
+                fm = btn.fontMetrics()
+                w = fm.horizontalAdvance(label) + (20 if icon_key else 0) + 24
+                btn.setMinimumWidth(w)
+            return btn
+
+        def _make_split_btn(label, icon_key, default_fn, menu_items):
+            wrap = QFrame()
+            wrap.setObjectName("ribbonSplitWrap")
+            wrap.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            hl = QHBoxLayout(wrap)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(0)
+
+            main_btn = QToolButton()
+            main_btn.setObjectName("ribbonSplitMain")
+            main_btn.setCursor(Qt.PointingHandCursor)
+            main_btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            _attach_centered_content(main_btn, label, icon_key, right_pad=0)
+            if label:
+                fm = main_btn.fontMetrics()
+                main_btn.setMinimumWidth(fm.horizontalAdvance(label) + (22 if icon_key else 0) + 22)
+            main_btn.clicked.connect(default_fn)
+
+            arrow_btn = QToolButton()
+            arrow_btn.setObjectName("ribbonSplitArrow")
+            arrow_btn.setCursor(Qt.PointingHandCursor)
+            arrow_btn.setPopupMode(QToolButton.InstantPopup)
+            arrow_btn.setProperty("lucide_icon", "chevron_down")
+            arrow_btn.setIconSize(QSize(13, 13))
+
+            menu = QMenu(wrap)
+            for item_label, fn in menu_items:
+                act = QAction(item_label, wrap)
+                act.triggered.connect(fn)
+                menu.addAction(act)
+            arrow_btn.setMenu(menu)
+
+            hl.addWidget(main_btn)
+            hl.addWidget(arrow_btn)
+            wrap._main_btn = main_btn
+            wrap._arrow_btn = arrow_btn
+            return wrap
+
+        # File group
+        self.open_btn = _make_pill_btn("Open", "open")
+        self.save_btn = _make_pill_btn("Save", "save")
+        tb.addWidget(self.open_btn)
+        tb.addWidget(self.save_btn)
+        tb.addSeparator()
+
+        # Row group (Smart combined Add / Insert + Duplicate + Delete)
+        self.row_smart_btn = _make_split_btn(
+            "Row",
+            "row_add",
+            self._smart_add_or_insert_row,
+            [
+                ("Insert Row Below (Smart)", self._insert_row_below),
+                ("Insert Row Above", self._insert_row),
+                ("Add Row at End", self._add_row),
+            ],
+        )
+        self.add_btn = self.row_smart_btn
+        self.ins_btn = self.row_smart_btn
+        self.dup_btn = _make_pill_btn("Duplicate", "duplicate")
+        self.del_btn = _make_pill_btn("Delete", "trash")
+        tb.addWidget(self.row_smart_btn)
+        tb.addWidget(self.dup_btn)
+        tb.addWidget(self.del_btn)
+        tb.addSeparator()
+
+        # Column group (Add / Insert Col + Remove Col)
+        self.col_smart_btn = _make_split_btn(
+            "Column",
+            "col_add",
+            self._add_col_at_end,
+            [
+                ("Add Column at End", self._add_col_at_end),
+                ("Insert Column Left", self._insert_col_current_left),
+                ("Insert Column Right", self._insert_col_current_right),
+            ],
+        )
+        self.del_col_btn = _make_pill_btn("Remove Col", "col_del")
+        tb.addWidget(self.col_smart_btn)
+        tb.addWidget(self.del_col_btn)
+        tb.addSeparator()
+
+        # Edit & View group
+        self.undo_btn = _make_pill_btn("", "undo")
+        self.redo_btn = _make_pill_btn("", "redo")
+        self.wrap_btn = _make_pill_btn("Wrap", "wrap", checkable=True)
+        self.wrap_btn.setChecked(bool(self.config.get("wrap_text", False)))
+        self.find_btn = _make_pill_btn("Find", "search")
+        self.color_btn = _make_pill_btn("Colors", "palette")
+        self.settings_btn = _make_pill_btn("Settings", "settings")
+        for b in (self.undo_btn, self.redo_btn, self.wrap_btn,
+                  self.find_btn, self.color_btn, self.settings_btn):
+            tb.addWidget(b)
 
         self._search_wrap = QWidget()
         sr = QHBoxLayout(self._search_wrap)
@@ -2014,10 +2205,13 @@ class ExcelViewer(QMainWindow):
 
         self.open_btn.clicked.connect(self._open_dialog)
         self.save_btn.clicked.connect(self._save_file)
-        self.add_btn.clicked.connect(self._add_row)
-        self.ins_btn.clicked.connect(self._insert_row)
         self.dup_btn.clicked.connect(self._duplicate_row)
         self.del_btn.clicked.connect(self._delete_row)
+        self.del_col_btn.clicked.connect(self._delete_current_col)
+        self.undo_btn.clicked.connect(self.undo)
+        self.redo_btn.clicked.connect(self.redo)
+        self.wrap_btn.toggled.connect(self._toggle_wrap_from_ribbon)
+        self.find_btn.clicked.connect(self._toggle_search)
         self.color_btn.clicked.connect(self._cycle_row_coloring)
         self.settings_btn.clicked.connect(self._open_settings)
         self.search.textChanged.connect(self._on_search)
@@ -2242,14 +2436,29 @@ class ExcelViewer(QMainWindow):
                 self._shortcuts.append(sc)
 
         # Refresh toolbar button tooltips with active shortcuts
-        if hasattr(self, "add_btn"):
-            self.add_btn.setToolTip(f"Add Row ({sc_map.get('add_row', '')})")
-            self.ins_btn.setToolTip(
-                f"Insert Row Above ({sc_map.get('insert_row_above', '')}) · "
-                f"Below ({sc_map.get('insert_row_below', '')})"
+        if hasattr(self, "row_smart_btn"):
+            self.row_smart_btn.setToolTip(
+                f"Smart Add / Insert Row (auto-enters edit mode)\n"
+                f"Add at End: {sc_map.get('add_row', '')} · "
+                f"Insert Below: {sc_map.get('insert_row_below', '')} · "
+                f"Insert Above: {sc_map.get('insert_row_above', '')}"
             )
             self.dup_btn.setToolTip(f"Duplicate Row ({sc_map.get('duplicate_row', '')})")
             self.del_btn.setToolTip(f"Delete Row ({sc_map.get('delete_row', '')})")
+            if hasattr(self, "col_smart_btn"):
+                self.col_smart_btn.setToolTip("Add or Insert Column (dropdown for Left / Right)")
+            if hasattr(self, "del_col_btn"):
+                self.del_col_btn.setToolTip("Remove Selected Column")
+            if hasattr(self, "undo_btn"):
+                self.undo_btn.setToolTip(f"Undo ({sc_map.get('undo', '')})")
+            if hasattr(self, "redo_btn"):
+                self.redo_btn.setToolTip(f"Redo ({sc_map.get('redo', '')})")
+            if hasattr(self, "wrap_btn"):
+                self.wrap_btn.setToolTip("Toggle Wrap Text")
+            if hasattr(self, "find_btn"):
+                self.find_btn.setToolTip(f"Search ({sc_map.get('find', '')})")
+            if hasattr(self, "settings_btn"):
+                self.settings_btn.setToolTip(f"Settings ({sc_map.get('settings', '')})")
 
     def eventFilter(self, obj, ev):
         # Resolve widget refs safely — eventFilter can be called before
@@ -2544,13 +2753,79 @@ class ExcelViewer(QMainWindow):
             QMenu::indicator:checked {{ background: {acc}; border: 1.5px solid {acc};
                                         {chk_img_rule} }}
             QMenu::separator {{ height: 1px; background: {t['border']}; margin: 4px 10px; }}
-            QToolBar {{ background:{panel_qss}; border:none; padding:8px; spacing:6px; }}
-            QToolBar::separator {{ background:{t['border']}; width:1px; margin:4px 6px; }}
+            QToolBar#ribbonBar {{ background:{panel_qss}; border-bottom:1px solid {t['border']}; padding:7px 12px; spacing:7px; }}
+            QToolBar#ribbonBar::separator {{ background:{t['border']}; width:1px; margin:4px 4px; }}
             QPushButton {{ background:{btn_solid}; color:{t['text']};
                 border:1px solid {t['border']}; border-radius:8px;
                 padding:8px 16px; font-size:{med}px; }}
             QPushButton:hover {{ background:{t['header_bg']}; border-color:{t['text_dim']}; }}
             QPushButton:pressed {{ background:{t['text_dim']}; color:{t['bg']}; }}
+            QToolButton#ribbonBtn {{ background:{btn_solid}; color:{t['text']};
+                border:1px solid {t['border']}; border-radius:17px;
+                min-height:34px; max-height:34px;
+                padding:0px; font-size:{med}px; font-weight:500; }}
+            QToolButton#ribbonBtn:hover {{ background:{t['header_bg']}; border-color:{acc}; color:{t['text']}; }}
+            QToolButton#ribbonBtn:pressed {{ background:{acc}; border-color:{acc}; color:#ffffff; }}
+            QToolButton#ribbonBtn:checked {{ background:{sel_bg}; border-color:{acc}; color:#ffffff; }}
+            QToolButton#ribbonIconOnlyBtn {{ background:{btn_solid}; color:{t['text']};
+                border:1px solid {t['border']}; border-radius:17px;
+                min-height:34px; max-height:34px; min-width:36px; max-width:36px;
+                padding:0px; }}
+            QToolButton#ribbonIconOnlyBtn:hover {{ background:{t['header_bg']}; border-color:{acc}; }}
+            QToolButton#ribbonIconOnlyBtn:pressed {{ background:{acc}; border-color:{acc}; }}
+            QFrame#ribbonSplitWrap {{
+                background:{btn_solid};
+                border:1px solid {t['border']};
+                border-radius:17px;
+                min-height:32px; max-height:32px;
+            }}
+            QFrame#ribbonSplitWrap:hover {{
+                background:{t['header_bg']};
+                border-color:{acc};
+            }}
+            QToolButton#ribbonSplitMain {{
+                background:transparent;
+                border:none;
+                border-top-left-radius:16px;
+                border-bottom-left-radius:16px;
+                min-height:32px; max-height:32px;
+                padding:0px;
+            }}
+            QToolButton#ribbonSplitMain:hover {{
+                background:rgba(255,255,255,0.04);
+            }}
+            QToolButton#ribbonSplitMain:pressed {{
+                background:{acc};
+            }}
+            QToolButton#ribbonSplitArrow {{
+                background:transparent;
+                border:none;
+                border-left:1px solid {t['border']};
+                border-top-right-radius:16px;
+                border-bottom-right-radius:16px;
+                min-height:32px; max-height:32px;
+                min-width:24px; max-width:24px;
+                padding:0px;
+            }}
+            QToolButton#ribbonSplitArrow:hover {{
+                background:rgba(255,255,255,0.08);
+            }}
+            QToolButton#ribbonSplitArrow:pressed {{
+                background:{acc};
+            }}
+            QToolButton#ribbonSplitArrow::menu-indicator {{
+                image:none; width:0px;
+            }}
+            QToolButton#ribbonBtn QLabel, QToolButton#ribbonSplitMain QLabel, QToolButton#ribbonIconOnlyBtn QLabel {{
+                background:transparent; border:none; padding:0px; margin:0px;
+                color:{t['text']}; font-size:{max(13, min(15, med - 1))}px; font-weight:500;
+            }}
+            QToolButton#ribbonBtn:checked QLabel {{
+                color:#ffffff;
+            }}
+            QLabel#ribbonTextLbl {{
+                padding-top:0px;
+            }}
             QLineEdit {{ background:{btn_solid}; color:{t['text']};
                 border:1px solid {t['border']}; border-radius:8px;
                 padding:8px 12px; font-size:{med}px;
@@ -2642,6 +2917,27 @@ class ExcelViewer(QMainWindow):
         self._apply_headers_visibility()
         self._apply_tab_colors()
         self._update_sort_indicator()
+        # Render / recolor all Lucide vector icons on the ribbon
+        if hasattr(self, "_toolbar"):
+            icon_px = max(15, min(17, med - 1))
+            rib_font = QFont(ff)
+            rib_font.setPixelSize(max(13, min(15, med - 1)))
+            rib_fm = QFontMetrics(rib_font)
+            for btn in self._toolbar.findChildren(QAbstractButton):
+                ikey = btn.property("lucide_icon")
+                if ikey:
+                    icon_pm = make_lucide_icon(ikey, t["text"], icon_px).pixmap(icon_px, icon_px)
+                    if hasattr(btn, "_icon_lbl") and btn._icon_lbl is not None:
+                        btn._icon_lbl.setPixmap(icon_pm)
+                        btn._icon_lbl.setFixedSize(icon_px, icon_px)
+                    else:
+                        btn.setIconSize(QSize(icon_px, icon_px))
+                        btn.setIcon(QIcon(icon_pm))
+                if hasattr(btn, "_text_lbl") and btn._text_lbl is not None:
+                    txt = btn._text_lbl.text()
+                    extra = 22 if btn.objectName() == "ribbonSplitMain" else 28
+                    btn.setMinimumWidth(rib_fm.horizontalAdvance(txt) + (icon_px + 7 if ikey else 0) + extra)
+
         # Repaint the row header when colors change
         if hasattr(self, "_row_header"):
             self._row_header.viewport().update()
@@ -3779,11 +4075,87 @@ class ExcelViewer(QMainWindow):
             self.view.setColumnWidth(col, w)
             self._save_col_width(col, w)
 
+    def _focus_and_edit_new_row(self, src_row, preferred_col=None):
+        proxy = self.view.model()
+        if not proxy or src_row < 0:
+            return
+        m = proxy.sourceModel()
+        if src_row >= m.rowCount():
+            src_row = m.rowCount() - 1
+        if src_row < 0:
+            return
+        col = preferred_col
+        if col is None or col < 0 or col >= m.columnCount() or self.view.isColumnHidden(col):
+            col = 0
+            for c in range(m.columnCount()):
+                if not self.view.isColumnHidden(c):
+                    col = c
+                    break
+        src_idx = m.index(src_row, col)
+        proxy_idx = proxy.mapFromSource(src_idx)
+        if not proxy_idx.isValid() and proxy.rowCount() > 0:
+            proxy_idx = proxy.index(proxy.rowCount() - 1, col)
+        if proxy_idx.isValid():
+            self.view.setFocus(Qt.OtherFocusReason)
+            self.view.setCurrentIndex(proxy_idx)
+            self.view.scrollTo(proxy_idx)
+            QTimer.singleShot(0, lambda idx=proxy_idx: self.view.edit(idx))
+
+    def _smart_add_or_insert_row(self):
+        proxy = self.view.model()
+        if not proxy:
+            return
+        m = proxy.sourceModel()
+        rows = [r for r in self._selected_source_rows() if not m._is_header_row(r)]
+        if not rows or rows[-1] >= m.rowCount() - 1:
+            self._add_row()
+        else:
+            self._insert_row_below()
+
+    def _insert_col_current_left(self):
+        proxy = self.view.model()
+        if not proxy:
+            return
+        cur = self.view.currentIndex()
+        col = cur.column() if cur.isValid() else 0
+        self._insert_col(col)
+
+    def _insert_col_current_right(self):
+        proxy = self.view.model()
+        if not proxy:
+            return
+        cur = self.view.currentIndex()
+        col = (cur.column() + 1) if cur.isValid() else proxy.columnCount()
+        self._insert_col(col)
+
+    def _delete_current_col(self):
+        proxy = self.view.model()
+        if not proxy:
+            return
+        if proxy.columnCount() <= 1:
+            self._toast.show_msg("Cannot remove the only column", color="#a33")
+            return
+        cur = self.view.currentIndex()
+        if not cur.isValid():
+            self._toast.show_msg("No column selected", color="#a33")
+            return
+        self._delete_col(cur.column())
+
+    def _toggle_wrap_from_ribbon(self, checked):
+        self.config["wrap_text"] = bool(checked)
+        save_config(self.config)
+        self._apply_wrap()
+        self._toast.show_msg(
+            f"Wrap text {'on' if checked else 'off'}", color="#555")
+
     def _insert_row_at(self, row):
         proxy = self.view.model()
         if not proxy: return
-        proxy.sourceModel().add_row(at=row)
+        m = proxy.sourceModel()
+        m.add_row(at=row)
+        self._apply_wrap()
         self._update_status()
+        self._focus_and_edit_new_row(row)
 
     def _duplicate_row_at(self, row):
         proxy = self.view.model()
@@ -3799,7 +4171,12 @@ class ExcelViewer(QMainWindow):
 
     def _add_row(self):
         proxy = self.view.model()
-        if proxy: proxy.sourceModel().add_row(); self._update_status()
+        if not proxy: return
+        m = proxy.sourceModel()
+        m.add_row()
+        self._apply_wrap()
+        self._update_status()
+        self._focus_and_edit_new_row(m.rowCount() - 1)
 
     def _on_cell_enter_commit(self, proxy_index):
         proxy = self.view.model()
@@ -3816,10 +4193,7 @@ class ExcelViewer(QMainWindow):
             m.add_row()
             self._apply_wrap()
             self._update_status()
-            nxt = proxy.index(proxy.rowCount() - 1, c)
-            if nxt.isValid():
-                self.view.setCurrentIndex(nxt)
-                self.view.scrollTo(nxt)
+            self._focus_and_edit_new_row(m.rowCount() - 1, preferred_col=c)
 
     def _insert_row(self):
         proxy = self.view.model()
@@ -3829,12 +4203,17 @@ class ExcelViewer(QMainWindow):
         m = proxy.sourceModel()
         if not rows:
             m.add_row()
+            target = m.rowCount() - 1
         else:
             at = rows[0]
+            if m._is_header_row(at):
+                at = 1
             for _ in range(len(rows)):
                 m.add_row(at=at)
+            target = at
         self._apply_wrap()
         self._update_status()
+        self._focus_and_edit_new_row(target)
 
     def _insert_row_below(self):
         proxy = self.view.model()
@@ -3844,12 +4223,15 @@ class ExcelViewer(QMainWindow):
         m = proxy.sourceModel()
         if not rows:
             m.add_row()
+            target = m.rowCount() - 1
         else:
             at = rows[-1] + 1
             for _ in range(len(rows)):
                 m.add_row(at=at)
+            target = at
         self._apply_wrap()
         self._update_status()
+        self._focus_and_edit_new_row(target)
 
     def _duplicate_row(self):
         proxy = self.view.model()
@@ -3892,7 +4274,12 @@ class ExcelViewer(QMainWindow):
             cur = "cycle"
         nxt = order[(order.index(cur) + 1) % len(order)]
         self.config["row_coloring"] = nxt
-        self.color_btn.setText(f"🎨 Colors: {nxt.title()}")
+        if hasattr(self.color_btn, "_text_lbl") and self.color_btn._text_lbl is not None:
+            self.color_btn._text_lbl.setText(f"Colors: {nxt.title()}")
+            fm = self.color_btn._text_lbl.fontMetrics()
+            self.color_btn.setMinimumWidth(fm.horizontalAdvance(f"Colors: {nxt.title()}") + 52)
+        else:
+            self.color_btn.setText(f"Colors: {nxt.title()}")
         for m in self.models.values(): m.refresh_style()
         save_config(self.config)
         self._toast.show_msg(f"Row coloring: {nxt}", color="#555")
@@ -4273,6 +4660,10 @@ class ExcelViewer(QMainWindow):
                 self._act_show_statusbar.setChecked(
                     self.config.get("show_statusbar", True))
                 self._act_show_statusbar.blockSignals(False)
+            if hasattr(self, "wrap_btn"):
+                self.wrap_btn.blockSignals(True)
+                self.wrap_btn.setChecked(bool(self.config.get("wrap_text", False)))
+                self.wrap_btn.blockSignals(False)
             self._apply_shortcuts()
             self._apply_theme()
             self._apply_row_height()
@@ -4304,6 +4695,10 @@ class ExcelViewer(QMainWindow):
         self.config.update(copy.deepcopy(CONFIG))
         save_config(self.config)
         # Re-apply everything the config affects
+        if hasattr(self, "wrap_btn"):
+            self.wrap_btn.blockSignals(True)
+            self.wrap_btn.setChecked(bool(self.config.get("wrap_text", False)))
+            self.wrap_btn.blockSignals(False)
         self._apply_shortcuts()
         self._apply_theme()
         self._apply_row_height()
