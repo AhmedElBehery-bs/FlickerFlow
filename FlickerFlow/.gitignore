@@ -30,3 +30,7 @@ __pycache__/
 
 # Ignored folder
 internal/
+
+#patch
+src/.patch_backups/
+src/patch_config.json

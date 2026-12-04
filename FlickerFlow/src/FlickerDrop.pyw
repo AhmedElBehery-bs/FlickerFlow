@@ -1,12 +1,12 @@
 # ============================================================
 #  FlickerDrop
-#  A quick-capture thought log that appends entries to an Excel
-#  workbook (.xlsx) using openpyxl.
+#  A fast-capture thought log built with CustomTkinter that
+#  appends entries to Excel (.xlsx) workbooks using openpyxl.
 #
-#  Features: multi-sheet tabs, recent-entries preview with
-#  click-to-copy, undo, single-instance lock, dark/light theme.
+#  Features: Multi-sheet tabs, recent entries preview with
+#  click-to-copy, undo, single-instance lock, and themes.
 #
-#  Requirements:  customtkinter, openpyxl
+#  Requirements: customtkinter, openpyxl
 # ============================================================
 
 

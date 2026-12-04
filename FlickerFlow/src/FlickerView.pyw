@@ -31,15 +31,15 @@ try:
     from PySide6.QtCore import (Qt, QAbstractTableModel, QModelIndex,
                                 QSortFilterProxyModel, QTimer, QEvent, QRect)
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
-                               QFontDatabase, QAction, QPen, QPainter,
-                               QPainterPath, QIcon)
+                                   QFontDatabase, QAction, QPen, QPainter,
+                                   QPainterPath, QIcon, QPalette, QFontMetrics)
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QTableView, QTabBar, QWidget, QVBoxLayout,
         QHBoxLayout, QLineEdit, QPushButton, QLabel, QStatusBar, QMessageBox,
         QFileDialog, QDialog, QFormLayout, QSpinBox, QCheckBox, QComboBox,
         QToolBar, QHeaderView, QDialogButtonBox, QAbstractItemView,
         QSizePolicy, QMenu, QColorDialog, QInputDialog, QSlider, QSizeGrip,
-        QStyledItemDelegate, QStyle, QStyleOptionSlider,
+        QStyledItemDelegate, QStyle, QStyleOptionSlider, QStyleOptionViewItem,
         QTabWidget, QScrollArea, QFrame, QTextEdit, QMenuBar)
 except Exception:
     log_exc()
@@ -84,8 +84,10 @@ CONFIG = {
                                       # sunset | rose | light
     "accent_color": "#3b82f6",
     "row_coloring": "cycle",
+    "auto_remove_empty_rows": True,
     "first_row_is_header": True,
     "wrap_text": False,
+    "max_row_height": 0,              # px; 0 = unlimited when wrap_text is on
     "frozen_first_col": False,
     "auto_backup": False,
     "max_col_width": 420,
@@ -231,6 +233,26 @@ ROW_PALETTE = ["#1a1f27", "#1d1a26", "#192430", "#1a241c",
                "#26201a", "#261a1d", "#182525", "#201a26"]
 ROW_PALETTE_LIGHT = ["#ffffff", "#f7f9fc", "#fbf7ff", "#f6fff9",
                      "#fffaf3", "#fff5f5", "#f4fbfb", "#f9f6ff"]
+
+ROW_PALETTES = {
+    "cycle": (ROW_PALETTE, ROW_PALETTE_LIGHT),
+    "pastel": (
+        ["#231d2b", "#1c262b", "#1e2922", "#2b251c", "#2b1d22", "#1f222e"],
+        ["#fdf2f8", "#f0f9ff", "#f0fdf4", "#fffbeb", "#fff1f2", "#eef2ff"],
+    ),
+    "oceanic": (
+        ["#0d1e2e", "#102538", "#132c42", "#0f2936", "#12303d"],
+        ["#f0f7ff", "#e6f2ff", "#ebf8ff", "#e6fffa", "#edf2f7"],
+    ),
+    "earth": (
+        ["#241d18", "#262119", "#1f2419", "#29201a", "#211d1a"],
+        ["#faf6f2", "#f7f3eb", "#f2f5ed", "#fcf5ed", "#f5f2ef"],
+    ),
+    "mono": (
+        ["#141414", "#1b1b1b", "#222222", "#181818"],
+        ["#ffffff", "#f4f4f5", "#e4e4e7", "#fafafa"],
+    ),
+}
 
 
 def _rgba(hex_color, alpha):
@@ -411,9 +433,9 @@ class SheetModel(QAbstractTableModel):
             if mode == "alternate":
                 return QBrush(QColor(theme["row_alt1"] if dr % 2 == 0
                                      else theme["row_alt2"]))
-            if mode == "cycle":
-                palette = (ROW_PALETTE_LIGHT if self.cfg("theme") == "light"
-                           else ROW_PALETTE)
+            if mode in ROW_PALETTES:
+                dark_p, light_p = ROW_PALETTES[mode]
+                palette = light_p if self.cfg("theme") == "light" else dark_p
                 return QBrush(QColor(palette[dr % len(palette)]))
             return None
         return None
@@ -435,10 +457,37 @@ class SheetModel(QAbstractTableModel):
         row[c] = parsed
         self.dataChanged.emit(index, index, [Qt.DisplayRole, Qt.EditRole])
         self.app.mark_dirty()
+        if (self.cfg("auto_remove_empty_rows", True)
+                and not self._is_header_row(r)
+                and self._is_row_empty(r)):
+            QTimer.singleShot(10, self.app._cleanup_empty_rows)
         # Real-time sort: if we're sorting by this exact column, re-apply
         # the sort so the row jumps into its correct position immediately.
         self.app._after_cell_edit(c)
         return True
+
+    def _is_row_empty(self, r):
+        if r < 0 or r >= len(self.sheet.rows):
+            return False
+        for v in self.sheet.rows[r]:
+            if v is not None and str(v).strip() != "":
+                return False
+        return True
+
+    def remove_empty_rows(self):
+        start = 1 if self.cfg("first_row_is_header", True) else 0
+        to_del = [r for r in range(len(self.sheet.rows) - 1, start - 1, -1)
+                  if self._is_row_empty(r)]
+        if not to_del:
+            return 0
+        self.beginResetModel()
+        for r in to_del:
+            del self.sheet.rows[r]
+            if r < len(self.sheet.styles):
+                del self.sheet.styles[r]
+        self.endResetModel()
+        self.app.mark_dirty()
+        return len(to_del)
 
     def _parse(self, value, old, col):
         if value is None: return None
@@ -835,16 +884,17 @@ class SettingsDialog(QDialog):
         self._section(form, "Row coloring")
 
         self.row_coloring = QComboBox()
-        self.row_coloring.addItems(["off", "alternate", "cycle"])
+        self.row_coloring.addItems(
+            ["off", "alternate", "cycle", "pastel", "oceanic", "earth", "mono"])
         self.row_coloring.setCurrentText(cfg.get("row_coloring", "cycle"))
         form.addRow("Row coloring:", self.row_coloring)
 
         self.apply_all = QCheckBox()
         self.apply_all.setChecked(cfg.get("apply_to_all_sheets", True))
         self.apply_all.setToolTip(
-            "ON = appearance settings affect every sheet.\n"
-            "OFF = only the current sheet (stored as overrides).")
-        form.addRow("Apply to all sheets:", self.apply_all)
+            "ON = appearance settings affect every tab.\n"
+            "OFF = only the current tab (stored as overrides).")
+        form.addRow("Apply to all tabs:", self.apply_all)
 
     # ================================================================
     # TAB 2 — Table Layout
@@ -862,6 +912,15 @@ class SettingsDialog(QDialog):
         self.wrap = QCheckBox()
         self.wrap.setChecked(cfg.get("wrap_text", False))
         form.addRow("Wrap text:", self.wrap)
+
+        self.max_row_h = QSpinBox()
+        self.max_row_h.setRange(0, 2000)
+        self.max_row_h.setValue(int(cfg.get("max_row_height", 0)))
+        self.max_row_h.setSpecialValueText("(unlimited)")
+        self.max_row_h.setToolTip(
+            "Maximum row height when Wrap Text is enabled.\n"
+            "0 = unlimited so multi-line text never gets cut off.")
+        form.addRow("Max row height (wrap):", self.max_row_h)
 
         self.frozen = QCheckBox()
         self.frozen.setChecked(cfg.get("frozen_first_col", False))
@@ -925,7 +984,7 @@ class SettingsDialog(QDialog):
         self.autofit_on_open.setChecked(
             cfg.get("autofit_on_open", True))
         self.autofit_on_open.setToolTip(
-            "Auto-fit columns when a sheet has no saved width yet.\n"
+            "Auto-fit columns when a tab has no saved width yet.\n"
             "Off = keep the file's own widths on first open.")
         form.addRow("Autofit columns on open:", self.autofit_on_open)
 
@@ -1009,6 +1068,13 @@ class SettingsDialog(QDialog):
         self.confirm_delete.setChecked(cfg.get("confirm_delete", False))
         form.addRow("Confirm before deleting row:", self.confirm_delete)
 
+        self.auto_remove_empty = QCheckBox()
+        self.auto_remove_empty.setChecked(
+            cfg.get("auto_remove_empty_rows", True))
+        self.auto_remove_empty.setToolTip(
+            "Automatically remove completely blank rows while editing.")
+        form.addRow("Auto-remove empty rows:", self.auto_remove_empty)
+
         self._section(form, "Session")
 
         self.save_zoom = QCheckBox()
@@ -1054,7 +1120,7 @@ class SettingsDialog(QDialog):
         cfg = self._cfg
         form = self._add_tab("Advanced")
 
-        self._section(form, "Chrome visibility")
+        self._section(form, "Visibility")
 
         self.show_toolbar = QCheckBox()
         self.show_toolbar.setChecked(cfg.get("show_toolbar", True))
@@ -1120,6 +1186,7 @@ class SettingsDialog(QDialog):
             # Table layout
             "first_row_is_header": self.first_hdr.isChecked(),
             "wrap_text": self.wrap.isChecked(),
+            "max_row_height": self.max_row_h.value(),
             "frozen_first_col": self.frozen.isChecked(),
             "show_row_numbers": self.show_rows.isChecked(),
             "row_header_width": self.row_header_width.value(),
@@ -1140,6 +1207,7 @@ class SettingsDialog(QDialog):
             # Behavior
             "edit_trigger": self.edit_trigger.currentText(),
             "confirm_delete": self.confirm_delete.isChecked(),
+            "auto_remove_empty_rows": self.auto_remove_empty.isChecked(),
             "save_zoom": self.save_zoom.isChecked(),
             "default_sort_col": self.default_sort_col.value(),
             "default_sort_desc": self.default_sort_desc.isChecked(),
@@ -1191,7 +1259,7 @@ class RowHeader(QHeaderView):
             super().paintSection(painter, rect, logicalIndex)
             return
 
-        bg, fg, border = info
+        bg, fg, border, is_selected = info
         painter.save()
         painter.fillRect(rect, bg)
         if border is not None:
@@ -1201,6 +1269,8 @@ class RowHeader(QHeaderView):
         # Always use the explicit font size — never inherit from stale state
         f = painter.font()
         f.setPixelSize(self._font_px)
+        if is_selected:
+            f.setBold(True)
         painter.setFont(f)
         if fg is not None:
             painter.setPen(fg)
@@ -1213,10 +1283,11 @@ class GridDelegate(QStyledItemDelegate):
     colors), selection fill, text, alignment etc. exactly as QTableView
     normally would."""
 
-    def __init__(self, get_grid_cfg, get_sel_cfg):
+    def __init__(self, get_grid_cfg, get_sel_cfg, get_wrap_cfg=None):
         super().__init__()
         self._get_grid_cfg = get_grid_cfg
         self._get_sel_cfg = get_sel_cfg
+        self._get_wrap_cfg = get_wrap_cfg
 
     def createEditor(self, parent, option, index):
         editor = QTextEdit(parent)
@@ -1244,41 +1315,97 @@ class GridDelegate(QStyledItemDelegate):
                     return True
         return super().eventFilter(editor, event)
 
+    def sizeHint(self, option, index):
+        sh = super().sizeHint(option, index)
+        wrap = False
+        if self._get_wrap_cfg:
+            try:
+                wrap = bool(self._get_wrap_cfg())
+            except Exception:
+                wrap = False
+        if wrap:
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            if opt.text:
+                w = max(24, opt.rect.width() - 12) if opt.rect.width() > 24 else 200
+                fm = QFontMetrics(opt.font)
+                br = fm.boundingRect(
+                    QRect(0, 0, w, 100000),
+                    Qt.TextWordWrap | Qt.TextExpandTabs | Qt.AlignLeft,
+                    opt.text,
+                )
+                sh.setHeight(max(sh.height(), br.height() + 12))
+        return sh
+
     def paint(self, painter, option, index):
-        super().paint(painter, option, index)
+        wrap = False
+        if self._get_wrap_cfg:
+            try:
+                wrap = bool(self._get_wrap_cfg())
+            except Exception:
+                wrap = False
+
+        if wrap:
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            text = opt.text
+            opt.text = ""
+            opt.textElideMode = Qt.ElideNone
+            style = opt.widget.style() if opt.widget else QApplication.style()
+            style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+            if text:
+                painter.save()
+                painter.setFont(opt.font)
+                cg = (QPalette.Normal if (opt.state & QStyle.State_Enabled)
+                      else QPalette.Disabled)
+                if opt.state & QStyle.State_Selected:
+                    fg = opt.palette.color(cg, QPalette.HighlightedText)
+                else:
+                    brush = index.data(Qt.ForegroundRole)
+                    fg = (brush.color() if isinstance(brush, QBrush)
+                          else opt.palette.color(cg, QPalette.Text))
+                painter.setPen(fg)
+                text_rect = opt.rect.adjusted(6, 4, -6, -4)
+                align = opt.displayAlignment | Qt.TextWordWrap | Qt.TextExpandTabs
+                painter.drawText(text_rect, align, text)
+                painter.restore()
+        else:
+            super().paint(painter, option, index)
 
         # ---- grid lines ----
+        visible, width, color_str = False, 0, ""
         try:
             visible, width, color_str = self._get_grid_cfg()
         except Exception:
             visible = False
         if visible and width > 0:
-            c = QColor(color_str)
-            if c.isValid():
+            grid_c = QColor(color_str)
+            if grid_c.isValid():
                 painter.save()
-                pen = QPen(c)
-                pen.setWidth(int(width))
-                painter.setPen(pen)
-                r = option.rect
-                painter.drawLine(r.topRight(), r.bottomRight())
-                painter.drawLine(r.bottomLeft(), r.bottomRight())
+                grid_pen = QPen(grid_c)
+                grid_pen.setWidth(int(width))
+                painter.setPen(grid_pen)
+                grid_r = option.rect
+                painter.drawLine(grid_r.topRight(), grid_r.bottomRight())
+                painter.drawLine(grid_r.bottomLeft(), grid_r.bottomRight())
                 painter.restore()
 
         # ---- selection border ----
+        sel_cfg = None
         try:
             sel_cfg = self._get_sel_cfg()
         except Exception:
             sel_cfg = None
         if (sel_cfg and sel_cfg["border"]
                 and (option.state & QStyle.State_Selected)):
-            c = QColor(sel_cfg["color"])
-            if c.isValid():
+            sel_c = QColor(sel_cfg["color"])
+            if sel_c.isValid():
                 painter.save()
-                pen = QPen(c)
-                pen.setWidth(int(sel_cfg["width"]))
-                painter.setPen(pen)
-                r = option.rect.adjusted(0, 0, -1, -1)
-                painter.drawRect(r)
+                sel_pen = QPen(sel_c)
+                sel_pen.setWidth(int(sel_cfg["width"]))
+                painter.setPen(sel_pen)
+                sel_r = option.rect.adjusted(0, 0, -1, -1)
+                painter.drawRect(sel_r)
                 painter.restore()
 
 class ColoredTabBar(QTabBar):
@@ -1669,6 +1796,8 @@ class ExcelViewer(QMainWindow):
         old_vh.setParent(None)
         old_vh.deleteLater()
         self._row_header = RowHeader(self.view, self._row_header_paint_data)
+        self._row_header.setSectionsClickable(True)
+        self._row_header.setHighlightSections(True)
         self.view.setVerticalHeader(self._row_header)
         self._row_header.setContextMenuPolicy(Qt.CustomContextMenu)
         self._row_header.customContextMenuRequested.connect(self._row_header_context_menu)
@@ -1781,7 +1910,9 @@ class ExcelViewer(QMainWindow):
         # BackgroundRole (row colors) is preserved. Native grid is off.
         self.view.setShowGrid(False)
         self.frozen_view.setShowGrid(False)
-        self._grid_delegate = GridDelegate(self._grid_cfg, self._sel_cfg)
+        self._grid_delegate = GridDelegate(
+            self._grid_cfg, self._sel_cfg,
+            lambda: self.config.get("wrap_text", False))
         self.view.setItemDelegate(self._grid_delegate)
         self.frozen_view.setItemDelegate(self._grid_delegate)
 
@@ -1915,6 +2046,7 @@ class ExcelViewer(QMainWindow):
     def eventFilter(self, obj, ev):
         # Resolve widget refs safely — eventFilter can be called before
         # _build_ui finishes creating them (e.g. on the mini-bar's Polish event).
+        pos = None
         view = getattr(self, "view", None)
         frozen_view = getattr(self, "frozen_view", None)
         search = getattr(self, "search", None)
@@ -1950,6 +2082,16 @@ class ExcelViewer(QMainWindow):
                         if pos.x() > last_col_rect.right():
                             self._add_col_at_end()
                             return True
+
+            if ev.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+                mods = ev.modifiers(); key = ev.key()
+                if key in (Qt.Key_Delete, Qt.Key_Backspace) and not mods:
+                    if (self.view.state() != QAbstractItemView.EditingState
+                            and self.frozen_view.state() != QAbstractItemView.EditingState):
+                        if ev.type() == QEvent.KeyPress:
+                            self._clear_selection()
+                        ev.accept()
+                        return True
 
             if ev.type() == QEvent.KeyPress:
                 mods = ev.modifiers(); key = ev.key()
@@ -2013,14 +2155,9 @@ class ExcelViewer(QMainWindow):
 
     def _after_cell_edit(self, edited_col):
         """Called by SheetModel.setData after every successful edit.
-        - If wrap text is on, recompute row heights so wrapped content fits
+        - Recompute row heights so wrapped/multiline content fits
         - If sorting is active on the edited column, re-sort the proxy."""
-        # Wrap text: recompute row heights so the new content fits
-        if self.config.get("wrap_text", False):
-            m = self.view.model()
-            if m is not None and m.rowCount() < 500:
-                self.view.resizeRowsToContents()
-                self.frozen_view.resizeRowsToContents()
+        self._apply_wrap()
         # Sorting: re-apply only when the edited cell is in the sort column
         if self._sort_col < 0:
             return
@@ -2076,22 +2213,40 @@ class ExcelViewer(QMainWindow):
         }
 
     def _row_header_paint_data(self, logical_index):
-        """Return (bg, fg, border) for the row header, or None for default."""
-        if not self.config.get("row_header_match_row", False):
-            return None
+        """Return (bg, fg, border, is_selected) for the row header."""
         model = self._row_header.model()
         if model is None:
             return None
+        t = THEMES.get(self.config.get("theme", "midnight"), THEMES["midnight"])
+        sel_model = self.view.selectionModel()
+        is_selected = False
+        if sel_model is not None:
+            if sel_model.isRowSelected(logical_index, QModelIndex()):
+                is_selected = True
+            else:
+                for ix in sel_model.selectedIndexes():
+                    if ix.row() == logical_index:
+                        is_selected = True
+                        break
+        if is_selected:
+            sel_bg = (self.config.get("select_bg_override", "") or "").strip() \
+                     or t["select_bg"]
+            sel_fg = (self.config.get("select_fg_override", "") or "").strip() \
+                     or "#ffffff"
+            return QColor(sel_bg), QColor(sel_fg), QColor(t["border"]), True
+        if not self.config.get("row_header_match_row", False):
+            fg_hex = (self.config.get("row_header_text_color", "") or "").strip() \
+                     or t["header_text"]
+            return QColor(t["header_bg"]), QColor(fg_hex), QColor(t["border"]), False
         idx = model.index(logical_index, 0)
         bg_brush = model.data(idx, Qt.BackgroundRole)
         if bg_brush is None or not isinstance(bg_brush, QBrush):
             return None
         bg = bg_brush.color()
-        t = THEMES.get(self.config.get("theme", "midnight"), THEMES["midnight"])
         fg_hex = (self.config.get("row_header_text_color", "") or "").strip() \
                  or t["text_dim"]
         border = QColor(t["border"])
-        return bg, QColor(fg_hex), border
+        return bg, QColor(fg_hex), border, False
 
     # ---------------------------------------------------------- theme
     def _apply_theme(self):
@@ -2132,17 +2287,45 @@ class ExcelViewer(QMainWindow):
         app = QApplication.instance()
         f = QFont(ff); f.setPixelSize(fs); app.setFont(f)
 
+        # Render a crisp theme-matched checkmark PNG in memory/temp for QSS indicators
+        chk_path = (HERE / ".chk_icon.png").as_posix()
+        try:
+            from PySide6.QtGui import QPixmap
+            pm = QPixmap(32, 32)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            pen = QPen(QColor("#ffffff"))
+            pen.setWidthF(4.2)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawLine(7, 17, 13, 23)
+            p.drawLine(13, 23, 25, 9)
+            p.end()
+            pm.save(str(HERE / ".chk_icon.png"), "PNG")
+        except Exception:
+            chk_path = ""
+
+        chk_img_rule = f'image: url("{chk_path}");' if chk_path else ""
+
         self.setStyleSheet(f"""
             QMainWindow {{ background:{window_bg}; color:{t['text']}; }}
             QWidget {{ background:{window_bg}; color:{t['text']}; }}
-            QMenuBar {{ background:{t['panel']}; color:{t['text']}; border-bottom: 1px solid {t['border']}; padding: 4px 0px; }}
-            QMenuBar::item {{ background: transparent; padding: 6px 14px; border-radius: 4px; }}
-            QMenuBar::item:selected {{ background:{t['header_bg']}; }}
+            QMenuBar {{ background:{t['panel']}; color:{t['text']}; border-bottom: 1px solid {t['border']}; padding: 2px 4px; }}
+            QMenuBar::item {{ background: transparent; padding: 3px 12px; margin: 1px 2px; border-radius: 12px; border: 1px solid transparent; }}
+            QMenuBar::item:selected {{ background:{t['header_bg']}; border: 1px solid {acc}; color:{t['text']}; }}
+            QMenuBar::item:pressed {{ background:{acc}; color:#ffffff; }}
             QMenu {{ background:{t['panel']}; color:{t['text']};
                      border:1px solid {t['border']}; padding: 6px 0px; }}
-            QMenu::item {{ padding: 6px 24px 6px 24px; margin: 0px 2px; }}
+            QMenu::item {{ padding: 6px 24px 6px 28px; margin: 0px 2px; }}
             QMenu::item:selected {{ background:{t['select_bg']}; color:#ffffff;
                                     border-radius: 4px; }}
+            QMenu::indicator {{ width: 16px; height: 16px; margin-left: 6px; border-radius: 4px;
+                                border: 1.5px solid {t['text_dim']}; background: {btn_solid}; }}
+            QMenu::indicator:hover {{ border-color: {acc}; }}
+            QMenu::indicator:checked {{ background: {acc}; border: 1.5px solid {acc};
+                                        {chk_img_rule} }}
             QMenu::separator {{ height: 1px; background: {t['border']}; margin: 4px 10px; }}
             QToolBar {{ background:{panel_qss}; border:none; padding:8px; spacing:6px; }}
             QToolBar::separator {{ background:{t['border']}; width:1px; margin:4px 6px; }}
@@ -2159,7 +2342,13 @@ class ExcelViewer(QMainWindow):
             QComboBox, QSpinBox {{ background:{btn_solid}; color:{t['text']};
                 border:1px solid {t['border']}; border-radius:6px;
                 padding:6px 10px; font-size:{med}px; }}
-            QCheckBox {{ color:{t['text']}; font-size:{med}px; }}
+            QCheckBox {{ color:{t['text']}; font-size:{med}px; spacing: 8px; padding: 2px 0px; min-height: 24px; }}
+            QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px;
+                                    border: 1.5px solid {t['text_dim']}; background: {btn_solid}; }}
+            QCheckBox::indicator:hover {{ border-color: {acc}; background: {t['header_bg']}; }}
+            QCheckBox::indicator:checked {{ background: {acc}; border: 1.5px solid {acc};
+                                            {chk_img_rule} }}
+            QCheckBox::indicator:checked:hover {{ background: {acc}; border-color: {t['text']}; }}
             QTextEdit {{ background:{btn_solid}; color:{t['text']}; 
                 border:2px solid {acc}; font-size:{med}px; padding: 2px; }}
                 
@@ -2311,6 +2500,7 @@ class ExcelViewer(QMainWindow):
         self.config["file_path"] = str(p)
         save_config(self.config)
 
+        wb = None
         try:
             kwargs = {"data_only": False}
             if p.suffix.lower() == ".xlsm": kwargs["keep_vba"] = True
@@ -2320,6 +2510,8 @@ class ExcelViewer(QMainWindow):
                 "The file is open in Excel.\n\nClose it first and try again."); return
         except Exception as e:
             QMessageBox.critical(self, "Could not open", str(e)); return
+        if wb is None:
+            return
 
         self.workbook = wb
         self.file_path = path
@@ -2569,9 +2761,9 @@ class ExcelViewer(QMainWindow):
             self._on_selection_changed)
 
         self._apply_col_widths()
+        self._apply_column_visibility()
         self._apply_row_height()
         self._apply_wrap()
-        self._apply_column_visibility()
         self._apply_headers_visibility()
         # Sync sort state with this sheet's own proxy (sorting is per-sheet)
         sc = proxy.sortColumn()
@@ -2660,6 +2852,8 @@ class ExcelViewer(QMainWindow):
         # the user switches tabs before the debounce timer fires.
         self._pending_col_sizes[(self.current_sheet, idx)] = new
         self._col_save_timer.start(400)
+        if self.config.get("wrap_text", False):
+            self._apply_wrap()
 
     def _flush_col_widths(self):
         """Write all pending column widths in a single JSON update.
@@ -2719,14 +2913,69 @@ class ExcelViewer(QMainWindow):
         wrap = self.config.get("wrap_text", False)
         self.view.setWordWrap(wrap)
         self.frozen_view.setWordWrap(wrap)
-        if not self.view.model():
+        proxy = self.view.model()
+        if not proxy:
             return
-        # Apply baseline row heights first
-        self._apply_row_height()
-        if wrap and self.view.model().rowCount() < 500:
-            # Let rows grow to fit wrapped content
-            self.view.resizeRowsToContents()
-            self.frozen_view.resizeRowsToContents()
+        base_rh = self._row_height_eff()
+        hrh_raw = int(self.config.get("header_row_height", 0))
+        base_hrh = max(16, int(round(hrh_raw * self._zoom))) if hrh_raw > 0 else base_rh
+        is_hdr = self.config.get("first_row_is_header", True)
+        max_rh = int(self.config.get("max_row_height", 0))
+        if max_rh > 0:
+            max_rh = max(base_rh, int(round(max_rh * self._zoom)))
+
+        src_model = proxy.sourceModel()
+        cell_font = QFont(self.config.get("font_family", "Segoe UI"))
+        cell_font.setPixelSize(
+            src_model._font_size_eff() if hasattr(src_model, "_font_size_eff")
+            else max(8, int(round(self.config.get("font_size", 18) * self._zoom)))
+        )
+        hdr_font = QFont(cell_font)
+        if self.config.get("header_bold", True):
+            hdr_font.setBold(True)
+
+        fm_cell = QFontMetrics(cell_font)
+        fm_hdr = QFontMetrics(hdr_font)
+        line_h = fm_cell.lineSpacing()
+        col_widths = [max(24, self.view.columnWidth(c) - 12)
+                      for c in range(proxy.columnCount())]
+
+        for v in (self.view, self.frozen_view):
+            v.setWordWrap(wrap)
+            v.setTextElideMode(Qt.ElideNone if wrap else Qt.ElideRight)
+            vh = v.verticalHeader()
+            vh.setSectionResizeMode(QHeaderView.Interactive)
+            vh.setDefaultSectionSize(base_rh)
+
+        for r in range(proxy.rowCount()):
+            row_is_hdr = (r == 0 and is_hdr)
+            min_h = base_hrh if row_is_hdr else base_rh
+            needed_h = min_h
+            fm = fm_hdr if row_is_hdr else fm_cell
+            for c in range(proxy.columnCount()):
+                if self.view.isColumnHidden(c):
+                    continue
+                txt = proxy.data(proxy.index(r, c), Qt.DisplayRole)
+                if not txt:
+                    continue
+                s = str(txt)
+                if wrap:
+                    br = fm.boundingRect(
+                        QRect(0, 0, col_widths[c], 100000),
+                        Qt.TextWordWrap | Qt.TextExpandTabs | Qt.AlignLeft, s)
+                    h = br.height() + 12
+                elif "\n" in s:
+                    h = (s.count("\n") + 1) * line_h + 12
+                else:
+                    h = min_h
+                if h > needed_h:
+                    needed_h = h
+            if max_rh > 0 and needed_h > max_rh:
+                needed_h = max_rh
+            self.view.setRowHeight(r, needed_h)
+            self.frozen_view.setRowHeight(r, needed_h)
+        self.view.viewport().update()
+        self.frozen_view.viewport().update()
 
     # ---------------------------------------------------------- column visibility
     def _apply_column_visibility(self):
@@ -2755,6 +3004,7 @@ class ExcelViewer(QMainWindow):
         proxy = self.view.model()
         if proxy and hasattr(proxy, "set_filter"):
             proxy.set_filter(text)
+            self._apply_wrap()
         self._update_status()
 
     # ---------------------------------------------------------- context menus
@@ -2868,9 +3118,9 @@ class ExcelViewer(QMainWindow):
         if 0 <= idx < len(self.sheet_order):
             name = self.sheet_order[idx]
             # Identity group
-            menu.addAction("Rename sheet…",
+            menu.addAction("Rename tab…",
                            lambda: self._rename_sheet(name))
-            menu.addAction("Duplicate sheet",
+            menu.addAction("Duplicate tab",
                            lambda: self._duplicate_sheet(name))
             menu.addSeparator()
             # Appearance group
@@ -2880,14 +3130,14 @@ class ExcelViewer(QMainWindow):
                            lambda: self._clear_tab_color(name))
             menu.addSeparator()
             # Lifecycle group
-            menu.addAction("Hide sheet",
+            menu.addAction("Hide tab",
                            lambda: self._hide_sheet(name))
-            menu.addAction("Delete sheet",
+            menu.addAction("Delete tab",
                            lambda: self._delete_sheet(name))
             menu.addSeparator()
         # Creation group
-        menu.addAction("New sheet…", self._new_sheet)
-        menu.addAction("Unhide sheets…", self._unhide_sheet_dialog)
+        menu.addAction("New tab…", self._new_sheet)
+        menu.addAction("Unhide tabs…", self._unhide_sheet_dialog)
         menu.exec(self.tabbar.mapToGlobal(pos))
 
     # ---------------------------------------------------------- hide/unhide columns
@@ -2974,23 +3224,23 @@ class ExcelViewer(QMainWindow):
     def _hide_sheet(self, name):
         if name not in self.sheet_order: return
         if len(self.sheet_order) <= 1:
-            self._toast.show_msg("Cannot hide the last visible sheet",
+            self._toast.show_msg("Cannot hide the last visible tab",
                                  color="#a33"); return
         self.push_undo()
         self.sheets[name].hidden = True
         self.sheet_order.remove(name)
         self.mark_dirty()
         self._rebuild_tabbar()
-        self._toast.show_msg("Sheet hidden")
+        self._toast.show_msg("Tab hidden")
 
     def _unhide_sheet_dialog(self):
         hidden = [n for n, sd in self.sheets.items() if sd.hidden]
         if not hidden:
-            self._toast.show_msg("No hidden sheets", color="#555"); return
+            self._toast.show_msg("No hidden tabs", color="#555"); return
         dlg = QDialog(self)
-        dlg.setWindowTitle("Unhide Sheets")
+        dlg.setWindowTitle("Unhide Tabs")
         lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel("Select sheets to unhide:"))
+        lay.addWidget(QLabel("Select tabs to unhide:"))
         checks = []
         for n in hidden:
             cb = QCheckBox(n); cb.setChecked(True)
@@ -3016,18 +3266,18 @@ class ExcelViewer(QMainWindow):
         if changed:
             self.push_undo()
             self.mark_dirty(); self._rebuild_tabbar()
-            self._toast.show_msg("Sheets unhidden")
+            self._toast.show_msg("Tabs unhidden")
 
     def _rename_sheet(self, old_name):
         if old_name not in self.sheets: return
         new_name, ok = QInputDialog.getText(
-            self, "Rename sheet", "New name:", text=old_name)
+            self, "Rename tab", "New name:", text=old_name)
         if not ok: return
         new_name = new_name.strip()
         if not new_name or new_name == old_name: return
         if new_name in self.sheets:
             QMessageBox.warning(self, "Name in use",
-                                "That sheet name already exists."); return
+                                "That tab name already exists."); return
         self.push_undo()
         sd = self.sheets.pop(old_name)
         sd.name = new_name
@@ -3059,7 +3309,7 @@ class ExcelViewer(QMainWindow):
     def _duplicate_sheet(self, name):
         if name not in self.sheets or not self.workbook: return
         new_name, ok = QInputDialog.getText(
-            self, "Duplicate sheet", "New sheet name:", text=f"{name} Copy")
+            self, "Duplicate tab", "New tab name:", text=f"{name} Copy")
         if not ok: return
         new_name = new_name.strip()
         if not new_name or new_name in self.sheets: return
@@ -3097,10 +3347,10 @@ class ExcelViewer(QMainWindow):
     def _delete_sheet(self, name):
         if name not in self.sheet_order: return
         if len(self.sheet_order) <= 1:
-            self._toast.show_msg("Cannot delete the only sheet", color="#a33"); return
+            self._toast.show_msg("Cannot delete the only tab", color="#a33"); return
         r = QMessageBox.question(
-            self, "Delete sheet",
-            f"Delete sheet '{name}'?",
+            self, "Delete tab",
+            f"Delete tab '{name}'?",
             QMessageBox.Yes | QMessageBox.No)
         if r != QMessageBox.Yes: return
         self.push_undo()
@@ -3118,11 +3368,11 @@ class ExcelViewer(QMainWindow):
         if self.current_sheet == name:
             self.current_sheet = self.sheet_order[0] if self.sheet_order else None
         self._rebuild_tabbar()
-        self._toast.show_msg("Sheet deleted")
+        self._toast.show_msg("Tab deleted")
 
     def _new_sheet(self):
         if not self.workbook: return
-        name, ok = QInputDialog.getText(self, "New sheet", "Sheet name:", text="Sheet")
+        name, ok = QInputDialog.getText(self, "New tab", "Tab name:", text="Tab")
         if not ok: return
         name = name.strip()
         if not name or name in self.sheets: return
@@ -3135,9 +3385,9 @@ class ExcelViewer(QMainWindow):
             self._rebuild_tabbar()
             idx = self.sheet_order.index(name)
             self.tabbar.setCurrentIndex(idx)
-            self._toast.show_msg("Sheet created")
+            self._toast.show_msg("Tab created")
         except Exception as e:
-            QMessageBox.critical(self, "Could not create sheet", str(e))
+            QMessageBox.critical(self, "Could not create tab", str(e))
 
     def _set_tab_color(self, name):
         if name not in self.sheets: return
@@ -3224,6 +3474,25 @@ class ExcelViewer(QMainWindow):
         if not idx.isValid(): return None
         proxy = self.view.model()
         return proxy.mapToSource(idx).row() if proxy else None
+
+    def _selected_source_rows(self):
+        proxy = self.view.model()
+        if not proxy:
+            return []
+        rows = set()
+        for view in (self.view, self.frozen_view):
+            if not view.isVisible() and view is self.frozen_view:
+                continue
+            sm = view.selectionModel()
+            if sm:
+                for idx in sm.selectedIndexes():
+                    if idx.isValid():
+                        rows.add(proxy.mapToSource(idx).row())
+        if not rows:
+            cur = self._current_source_row()
+            if cur is not None:
+                rows.add(cur)
+        return sorted(rows)
 
     def _add_row_at_end(self):
         proxy = self.view.model()
@@ -3317,45 +3586,58 @@ class ExcelViewer(QMainWindow):
 
     def _insert_row(self):
         proxy = self.view.model()
-        if proxy:
-            r = self._current_source_row()
-            proxy.sourceModel().add_row(at=r if r is not None else None)
-            self._update_status()
+        if not proxy:
+            return
+        rows = self._selected_source_rows()
+        m = proxy.sourceModel()
+        if not rows:
+            m.add_row()
+        else:
+            at = rows[0]
+            for _ in range(len(rows)):
+                m.add_row(at=at)
+        self._apply_wrap()
+        self._update_status()
 
     def _duplicate_row(self):
         proxy = self.view.model()
         if not proxy: return
-        r = self._current_source_row()
-        if r is None:
-            self._toast.show_msg("No row selected", color="#a33"); return
         m = proxy.sourceModel()
-        if m._is_header_row(r):
-            self._toast.show_msg("Cannot duplicate header row", color="#a33"); return
-        m.duplicate_row(r); self._update_status()
+        rows = [r for r in self._selected_source_rows() if not m._is_header_row(r)]
+        if not rows:
+            self._toast.show_msg("No data row selected", color="#a33"); return
+        for r in reversed(rows):
+            m.duplicate_row(r)
+        self._apply_wrap()
+        self._update_status()
 
     def _delete_row(self):
         proxy = self.view.model()
         if not proxy: return
-        r = self._current_source_row()
-        if r is None:
-            self._toast.show_msg("No row selected", color="#a33"); return
         m = proxy.sourceModel()
-        if m._is_header_row(r):
-            self._toast.show_msg("Cannot delete header row", color="#a33"); return
+        rows = [r for r in self._selected_source_rows() if not m._is_header_row(r)]
+        if not rows:
+            self._toast.show_msg("No data row selected", color="#a33"); return
         if self.config.get("confirm_delete", False):
+            msg = (f"Delete row {rows[0] + 1}?" if len(rows) == 1
+                   else f"Delete {len(rows)} selected rows?")
             reply = QMessageBox.question(
-                self, "Delete row",
-                f"Delete row {r + 1}?",
+                self, "Delete row", msg,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply != QMessageBox.Yes:
                 return
-        m.delete_row(r)
-        self._toast.show_msg("Row deleted  ·  Ctrl+Z to undo", color="#555")
+        for r in reversed(rows):
+            m.delete_row(r)
+        self._apply_wrap()
+        label = "Row deleted" if len(rows) == 1 else f"{len(rows)} rows deleted"
+        self._toast.show_msg(f"{label}  ·  Ctrl+Z to undo", color="#555")
         self._update_status()
 
     def _cycle_row_coloring(self):
-        order = ["cycle", "alternate", "off"]
+        order = ["cycle", "alternate", "pastel", "oceanic", "earth", "mono", "off"]
         cur = self.config.get("row_coloring", "cycle")
+        if cur not in order:
+            cur = "cycle"
         nxt = order[(order.index(cur) + 1) % len(order)]
         self.config["row_coloring"] = nxt
         self.color_btn.setText(f"🎨 Colors: {nxt.title()}")
@@ -3488,14 +3770,30 @@ class ExcelViewer(QMainWindow):
                 row[c] = m._parse(val, row[c], c)
         m.endResetModel()
         self._restoring = False
+        if self.config.get("auto_remove_empty_rows", True):
+            m.remove_empty_rows()
         self.mark_dirty()
-        self._apply_row_height()
+        self._apply_wrap()
         self._toast.show_msg(f"Pasted {len(lines)} row(s)")
+
+    def _cleanup_empty_rows(self):
+        proxy = self.view.model()
+        if not proxy:
+            return
+        m = proxy.sourceModel()
+        removed = m.remove_empty_rows()
+        if removed:
+            self._apply_wrap()
+            self._update_status()
+            label = "1 empty row removed" if removed == 1 else f"{removed} empty rows removed"
+            self._toast.show_msg(label, color="#555")
 
     def _clear_selection(self):
         proxy = self.view.model()
         if not proxy: return
         sel = self.view.selectionModel().selectedIndexes()
+        if not sel and self.frozen_view.isVisible():
+            sel = self.frozen_view.selectionModel().selectedIndexes()
         if not sel:
             cur = self.view.currentIndex()
             if cur.isValid(): sel = [cur]
@@ -3503,18 +3801,30 @@ class ExcelViewer(QMainWindow):
         m = proxy.sourceModel()
         self.push_undo()
         self._restoring = True
+        src_coords = []
         for idx in sel:
             src = proxy.mapToSource(idx)
             r, c = src.row(), src.column()
             if m._is_header_row(r): continue
             if r < len(m.sheet.rows) and c < len(m.sheet.rows[r]):
                 m.sheet.rows[r][c] = None
+                src_coords.append((r, c))
         self._restoring = False
+        removed = 0
+        if self.config.get("auto_remove_empty_rows", True):
+            removed = m.remove_empty_rows()
+        if not removed:
+            for r, c in src_coords:
+                sidx = m.index(r, c)
+                m.dataChanged.emit(sidx, sidx)
         self.mark_dirty()
-        for idx in sel:
-            src = proxy.mapToSource(idx)
-            m.dataChanged.emit(src, src)
-        self._toast.show_msg("Cleared")
+        self._apply_wrap()
+        self._update_status()
+        if removed:
+            label = "Cleared · 1 empty row removed" if removed == 1 else f"Cleared · {removed} empty rows removed"
+            self._toast.show_msg(label, color="#555")
+        else:
+            self._toast.show_msg("Cleared")
 
     def _go_first_cell(self):
         proxy = self.view.model()
@@ -3784,7 +4094,7 @@ class ExcelViewer(QMainWindow):
         total = proxy.rowCount()
         sn = self.tabbar.currentIndex() + 1
         st = self.tabbar.count()
-        self.status_label.setText(f"Row {r} of {total}  ·  Sheet {sn}/{st}")
+        self.status_label.setText(f"Row {r} of {total}  ·  Tab {sn}/{st}")
         if self.dirty:
             self.save_label.setText("● Unsaved changes")
         elif self.file_path:
