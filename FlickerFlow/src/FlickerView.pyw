@@ -63,7 +63,7 @@ try:
     from PySide6.QtCore import (Qt, QAbstractTableModel, QModelIndex,
                                 QSortFilterProxyModel, QTimer, QEvent, QRect,
                                 QRectF, QPointF, QByteArray, QSize,
-                                QVariantAnimation, QEasingCurve,
+                                QVariantAnimation, QEasingCurve, QItemSelectionModel,
                                 qInstallMessageHandler, QtMsgType)
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
                                QFontDatabase, QAction, QPen, QPainter,
@@ -3023,6 +3023,8 @@ class ExcelViewer(QMainWindow):
         self.frozen_view.setVisible(False)
         self.frozen_view.setSelectionMode(QAbstractItemView.SingleSelection)
         self.frozen_view.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.frozen_view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.frozen_view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.frozen_view.setEditTriggers(
             QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
             | QAbstractItemView.AnyKeyPressed)
@@ -3033,6 +3035,11 @@ class ExcelViewer(QMainWindow):
         self.view = QTableView()
         self.view.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view.setAutoScroll(True)
         self.view.setEditTriggers(
             QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
             | QAbstractItemView.AnyKeyPressed)
@@ -3184,10 +3191,12 @@ class ExcelViewer(QMainWindow):
         self.frozen_view.horizontalHeader().sectionResized.connect(
             self._on_frozen_col_resized)
 
-        self.view.verticalScrollBar().valueChanged.connect(
-            self.frozen_view.verticalScrollBar().setValue)
-        self.frozen_view.verticalScrollBar().valueChanged.connect(
-            self.view.verticalScrollBar().setValue)
+        self._vscroll_anim = None
+        self._vscroll_target = 0
+
+        vsb = self.view.verticalScrollBar()
+        vsb.valueChanged.connect(self.frozen_view.verticalScrollBar().setValue)
+        self.frozen_view.verticalScrollBar().valueChanged.connect(vsb.setValue)
 
         # Grid + selection border rendered by a delegate so model
         # BackgroundRole (row colors) is preserved. Native grid is off.
@@ -3465,14 +3474,22 @@ class ExcelViewer(QMainWindow):
                             self._add_col_at_end()
                             return True
 
-            if ev.type() == QEvent.Wheel and (ev.modifiers() & Qt.ControlModifier):
-                delta = ev.angleDelta().y()
-                if delta > 0:
-                    self.zoom_in()
-                elif delta < 0:
-                    self.zoom_out()
-                ev.accept()
-                return True
+            if ev.type() == QEvent.Wheel:
+                if ev.modifiers() & Qt.ControlModifier:
+                    delta = ev.angleDelta().y()
+                    if delta > 0:
+                        self.zoom_in()
+                    elif delta < 0:
+                        self.zoom_out()
+                    ev.accept()
+                    return True
+                elif not (ev.modifiers() & Qt.ShiftModifier):
+                    dy = ev.angleDelta().y()
+                    if dy != 0:
+                        px_step = int(round((-dy / 120.0) * max(48, self._row_height_eff() * 1.6)))
+                        self._smooth_scroll_vertical(px_step)
+                        ev.accept()
+                        return True
 
             if ev.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
                 mods = ev.modifiers(); key = ev.key()
@@ -3486,6 +3503,14 @@ class ExcelViewer(QMainWindow):
 
             if ev.type() == QEvent.KeyPress:
                 mods = ev.modifiers(); key = ev.key()
+                if (key in (Qt.Key_Up, Qt.Key_Down)
+                        and not (mods & (Qt.ControlModifier | Qt.AltModifier))
+                        and self.view.state() != QAbstractItemView.EditingState
+                        and self.frozen_view.state() != QAbstractItemView.EditingState):
+                    delta_r = -1 if key == Qt.Key_Up else 1
+                    self._navigate_row_arrow(delta_r, extend=bool(mods & Qt.ShiftModifier))
+                    ev.accept()
+                    return True
                 if mods & Qt.ControlModifier:
                     if key == Qt.Key_C: self._on_copy(); return True
                     if key == Qt.Key_X: self._on_cut(); return True
@@ -3858,13 +3883,41 @@ class ExcelViewer(QMainWindow):
                 border-top:1px solid {t['border']}; }}
             QStatusBar::item {{ border: none; }}
             QStatusBar QLabel {{ color:{t['text_dim']}; padding:0 6px; font-size:{small}px; }}
-            QScrollBar:vertical, QScrollBar:horizontal {{ background:{t['bg']};
-                border:none; width:13px; height:13px; }}
-            QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
-                background:{t['border']}; border-radius:6px;
-                min-height:24px; min-width:24px; }}
-            QScrollBar::handle:hover {{ background:{t['text_dim']}; }}
-            QScrollBar::add-line, QScrollBar::sub-line {{ background:none; height:0; }}
+            QScrollBar:vertical {{
+                background: transparent;
+                border: none;
+                width: 10px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar:horizontal {{
+                background: transparent;
+                border: none;
+                height: 10px;
+                margin: 0px 4px 2px 4px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {t['border']};
+                border-radius: 4px;
+                min-height: 32px;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: {t['border']};
+                border-radius: 4px;
+                min-width: 32px;
+            }}
+            QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{
+                background: {t['text_dim']};
+            }}
+            QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed {{
+                background: {acc};
+            }}
+            QScrollBar::add-line, QScrollBar::sub-line,
+            QScrollBar::add-page, QScrollBar::sub-page {{
+                background: none;
+                border: none;
+                width: 0px;
+                height: 0px;
+            }}
             QSlider {{ border: none; background: transparent; }}
             QSlider::groove:horizontal {{ background:{t['border']}; height:4px;
                 border-radius:2px; margin: 0px 0; }}
@@ -3895,6 +3948,17 @@ class ExcelViewer(QMainWindow):
             #zoomSlider::handle:horizontal {{ background: {t['text_dim']};
                 width: 12px; height: 12px; margin: -5px 0; border-radius: 6px; }}
             #zoomSlider::handle:horizontal:hover {{ background: {t['text']}; }}
+            #vNavSlider {{ background: transparent; padding: 4px 0px; margin: 0px; }}
+            #vNavSlider::groove:vertical {{ background: {t['border']};
+                width: 4px; border-radius: 2px; }}
+            #vNavSlider::sub-page:vertical {{ background: {t['border']};
+                width: 4px; border-radius: 2px; }}
+            #vNavSlider::add-page:vertical {{ background: {acc};
+                width: 4px; border-radius: 2px; }}
+            #vNavSlider::handle:vertical {{ background: {t['text_dim']};
+                width: 12px; height: 22px; margin: 0 -4px; border-radius: 6px; }}
+            #vNavSlider::handle:vertical:hover {{ background: {acc}; }}
+            #vNavSlider::handle:vertical:pressed {{ background: #ffffff; }}
             #addSheetBtn {{ background: {alt_qss}; color: {t['text_dim']};
                 border: none;
                 border-top-left-radius: 10px; border-top-right-radius: 10px;
@@ -4301,13 +4365,101 @@ class ExcelViewer(QMainWindow):
                 self.view.setCurrentIndex(proxy.index(cur.row(), c)); break
         self._syncing = False
 
+    def _on_table_vscroll_range_changed(self, min_v, max_v):
+        if not hasattr(self, "v_nav_slider"):
+            return
+        self._syncing_vslider = True
+        self.v_nav_slider.setRange(min_v, max_v)
+        self.v_nav_slider.setVisible(max_v > min_v)
+        self._syncing_vslider = False
+
+    def _on_table_vscroll_changed(self, val):
+        if not hasattr(self, "v_nav_slider") or self._syncing_vslider:
+            return
+        self._syncing_vslider = True
+        self.v_nav_slider.setValue(val)
+        self._syncing_vslider = False
+
+    def _on_vnav_slider_moved(self, val):
+        if self._syncing_vslider:
+            return
+        if getattr(self, "_vscroll_anim", None) is not None:
+            try:
+                self._vscroll_anim.stop()
+            except Exception:
+                pass
+        self._syncing_vslider = True
+        self.view.verticalScrollBar().setValue(val)
+        self._syncing_vslider = False
+
+    def _smooth_scroll_vertical(self, delta_px):
+        vsb = self.view.verticalScrollBar()
+        if vsb.maximum() <= vsb.minimum():
+            return
+        if getattr(self, "_vscroll_anim", None) is not None and self._vscroll_anim.state() == QVariantAnimation.Running:
+            base = self._vscroll_target
+        else:
+            base = vsb.value()
+        target = max(vsb.minimum(), min(vsb.maximum(), base + delta_px))
+        self._vscroll_target = target
+        if target == vsb.value():
+            return
+        if getattr(self, "_vscroll_anim", None) is not None:
+            try:
+                self._vscroll_anim.stop()
+            except Exception:
+                pass
+        anim = QVariantAnimation(self)
+        anim.setDuration(95)
+        anim.setStartValue(vsb.value())
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.valueChanged.connect(lambda v: vsb.setValue(int(v)))
+        anim.start()
+        self._vscroll_anim = anim
+
+    def _navigate_row_arrow(self, delta_r, extend=False):
+        proxy = self.view.model()
+        if proxy is None or proxy.rowCount() == 0:
+            return
+        cur = self.view.currentIndex()
+        if not cur.isValid() and self.frozen_view.isVisible():
+            cur = self.frozen_view.currentIndex()
+        if not cur.isValid():
+            first_col = 0
+            for c in range(proxy.columnCount()):
+                if not self.view.isColumnHidden(c):
+                    first_col = c
+                    break
+            nxt = proxy.index(0, first_col)
+        else:
+            nr = max(0, min(proxy.rowCount() - 1, cur.row() + delta_r))
+            nc = cur.column()
+            if self.view.isColumnHidden(nc):
+                for c in range(proxy.columnCount()):
+                    if not self.view.isColumnHidden(c):
+                        nc = c
+                        break
+            nxt = proxy.index(nr, nc)
+        if not nxt.isValid():
+            return
+        sm = self.view.selectionModel()
+        if sm is not None:
+            flags = (QItemSelectionModel.Select | QItemSelectionModel.Current) if extend else (
+                QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Current)
+            sm.setCurrentIndex(nxt, flags)
+        else:
+            self.view.setCurrentIndex(nxt)
+        self.view.scrollTo(nxt, QAbstractItemView.EnsureVisible)
+        self._update_status()
+
     def _on_selection_changed(self, selected=None, deselected=None):
-        """Force full repaint on every selection change. Without this,
-        fast keyboard navigation can leave stale selection borders behind
-        because the custom GridDelegate draws them on top of the default
-        cell paint, and Qt's internal repaint batching doesn't always
-        cover the previous cell before the next one is painted."""
+        """Ensure the viewport scrolls smoothly to keep the active cell visible
+        and force full repaint on every selection change."""
         if hasattr(self, "view"):
+            cur = self.view.currentIndex()
+            if cur.isValid():
+                self.view.scrollTo(cur, QAbstractItemView.EnsureVisible)
             self.view.viewport().update()
             self.frozen_view.viewport().update()
         if hasattr(self, "_row_header"):
