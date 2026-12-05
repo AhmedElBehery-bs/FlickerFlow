@@ -68,7 +68,8 @@ try:
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
                                QFontDatabase, QAction, QPen, QPainter,
                                QPainterPath, QIcon, QPalette, QFontMetrics, QFontMetricsF, QPixmap,
-                               QTextDocument, QTextCursor, QTextCharFormat, QAbstractTextDocumentLayout)
+                               QTextDocument, QTextCursor, QTextCharFormat, QAbstractTextDocumentLayout,
+                               QSyntaxHighlighter)
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QTableView, QTabBar, QWidget, QVBoxLayout,
@@ -141,6 +142,10 @@ CONFIG = {
     "accent_color": "#3b82f6",
     "row_coloring": "cycle",
     "auto_remove_empty_rows": True,
+    "spell_check": True,
+    "spell_autocorrect": False,
+    "spell_language": "en",
+    "custom_dictionary": [],
     "first_row_is_header": True,
     "wrap_text": False,
     "max_row_height": 0,              # px; 0 = unlimited when wrap_text is on
@@ -427,6 +432,187 @@ def _rgba(hex_color, alpha):
     """Convert a hex color to an rgba() CSS string with the given alpha."""
     c = QColor(hex_color)
     return f"rgba({c.red()},{c.green()},{c.blue()},{alpha:.3f})"
+
+
+# ============================================================
+# SPELL CHECK ENGINE & WYSIWYG WAVY UNDERLINE HIGHLIGHTER
+# ============================================================
+try:
+    from spellchecker import SpellChecker as _PySpellChecker
+except Exception:
+    _PySpellChecker = None
+
+_WORD_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z'’]*[A-Za-z]\b|\b[A-Za-z]\b")
+_SKIP_SPAN_RE = re.compile(
+    r'https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.-]+|'
+    r'==\[#[0-9a-fA-F]{3,8}\]|<[^>]+>|`[^`\n]+`|\b\w+_\w+\b'
+)
+
+_BUILTIN_COMMON_WORDS = {
+    "timestamp", "timestamps", "filename", "filenames", "filepath",
+    "checkbox", "checkboxes", "checklist", "checklists", "markdown",
+    "dropdown", "tooltip", "tooltips", "toolbar", "config", "configs",
+    "autosave", "subtask", "subtasks", "metadata", "changelog",
+    "workflow", "workflows", "username", "usernames", "dataset", "datasets",
+}
+
+
+class SpellEngine:
+    """Fast cached spell-checker backed by pyspellchecker + custom dictionary."""
+
+    def __init__(self, lang="en", custom_words=None):
+        self._lang = lang or "en"
+        self._custom = set(_BUILTIN_COMMON_WORDS) | {
+            w.strip().lower() for w in (custom_words or []) if w and w.strip()
+        }
+        self._session_ignored = set()
+        self._cache = {}
+        self._suggest_cache = {}
+        self._sc = None
+        self._init_checker(self._lang)
+
+    def _init_checker(self, lang):
+        self._lang = lang or "en"
+        self._cache.clear()
+        self._suggest_cache.clear()
+        if _PySpellChecker is None:
+            self._sc = None
+            return
+        try:
+            self._sc = _PySpellChecker(language=self._lang)
+            if self._custom:
+                self._sc.word_frequency.load_words(list(self._custom))
+        except Exception:
+            self._sc = None
+
+    def set_language(self, lang):
+        if (lang or "en") != self._lang:
+            self._init_checker(lang or "en")
+
+    def sync_custom_words(self, words):
+        self._custom = set(_BUILTIN_COMMON_WORDS) | {
+            w.strip().lower() for w in (words or []) if w and w.strip()
+        }
+        self._cache.clear()
+        self._suggest_cache.clear()
+        if self._sc is not None and self._custom:
+            try:
+                self._sc.word_frequency.load_words(list(self._custom))
+            except Exception:
+                pass
+
+    def add_to_dictionary(self, word):
+        w = (word or "").strip().lower()
+        if not w:
+            return
+        self._custom.add(w)
+        self._cache[w] = True
+        self._suggest_cache.pop(w, None)
+        if self._sc is not None:
+            try:
+                self._sc.word_frequency.load_words([w])
+            except Exception:
+                pass
+
+    def ignore_word(self, word):
+        w = (word or "").strip().lower()
+        if not w:
+            return
+        self._session_ignored.add(w)
+        self._cache[w] = True
+
+    def is_correct(self, word):
+        if self._sc is None:
+            return True
+        if not word or len(word) <= 1:
+            return True
+        # Skip ALL-CAPS acronyms (e.g. NASA, API, HTML), words with digits, or camelCase/PascalCase
+        if word.isupper() or any(ch.isdigit() for ch in word):
+            return True
+        if any(ch.isupper() for ch in word[1:]):
+            return True
+        lw = word.lower().replace("’", "'")
+        if lw.endswith("'s") and len(lw) > 3:
+            lw = lw[:-2]
+        if lw in self._custom or lw in self._session_ignored:
+            return True
+        hit = self._cache.get(lw)
+        if hit is not None:
+            return hit
+        ok = len(self._sc.unknown([lw])) == 0
+        self._cache[lw] = ok
+        return ok
+
+    def suggestions(self, word, limit=5):
+        if self._sc is None or not word:
+            return []
+        lw = word.lower()
+        if lw in self._suggest_cache:
+            return self._suggest_cache[lw][:limit]
+        res = []
+        try:
+            cands = self._sc.candidates(lw)
+            if cands:
+                ranked = sorted(
+                    cands,
+                    key=lambda c: (-self._sc.word_frequency[c], abs(len(c) - len(lw))),
+                )
+                if word[0].isupper():
+                    ranked = [c.capitalize() for c in ranked]
+                res = ranked[:8]
+        except Exception:
+            res = []
+        self._suggest_cache[lw] = res
+        return res[:limit]
+
+    def autocorrect_word(self, word):
+        if self._sc is None or self.is_correct(word):
+            return None
+        try:
+            corr = self._sc.correction(word.lower())
+            if not corr or corr.lower() == word.lower():
+                return None
+            if word.istitle():
+                return corr.capitalize()
+            return corr
+        except Exception:
+            return None
+
+    def find_misspelled_spans(self, text):
+        """Return [(start, length, word), ...] for misspelled words in text."""
+        if self._sc is None or not text:
+            return []
+        skip_ranges = [(m.start(), m.end()) for m in _SKIP_SPAN_RE.finditer(text)]
+        out = []
+        for m in _WORD_TOKEN_RE.finditer(text):
+            s, e = m.start(), m.end()
+            if any(ks <= s and e <= ke for ks, ke in skip_ranges):
+                continue
+            w = m.group(0)
+            if not self.is_correct(w):
+                out.append((s, e - s, w))
+        return out
+
+
+class SpellHighlighter(QSyntaxHighlighter):
+    """Draws Windows Notepad-style red wavy underlines inside RichCellEditor."""
+
+    def __init__(self, doc, get_spell_engine, is_enabled):
+        super().__init__(doc)
+        self._get_spell_engine = get_spell_engine
+        self._is_enabled = is_enabled
+        self._fmt = QTextCharFormat()
+        self._fmt.setUnderlineStyle(QTextCharFormat.SpellCheckUnderline)
+        self._fmt.setUnderlineColor(QColor("#ef4444"))
+
+    def highlightBlock(self, text):
+        if not self._is_enabled or not self._is_enabled():
+            return
+        eng = self._get_spell_engine() if self._get_spell_engine else None
+        if eng is None:
+            return
+        for start, length, _ in eng.find_misspelled_spans(text):
+            self.setFormat(start, length, self._fmt)
 
 
 # ============================================================
@@ -1613,6 +1799,35 @@ class SettingsDialog(QDialog):
             "Automatically remove completely blank rows while editing.")
         form.addRow("Auto-remove empty rows:", self.auto_remove_empty)
 
+        self._section(form, "Spell Check & Auto-Correct")
+
+        self.spell_check_cb = QCheckBox()
+        self.spell_check_cb.setChecked(cfg.get("spell_check", True))
+        self.spell_check_cb.setToolTip(
+            "Underline misspelled words with red wavy lines in both view and edit mode.")
+        form.addRow("Auto spell check:", self.spell_check_cb)
+
+        self.spell_autocorrect_cb = QCheckBox()
+        self.spell_autocorrect_cb.setChecked(cfg.get("spell_autocorrect", False))
+        self.spell_autocorrect_cb.setToolTip(
+            "Automatically correct clear typos when pressing Space or punctuation.")
+        form.addRow("Auto-correct typos:", self.spell_autocorrect_cb)
+
+        self.spell_lang_combo = QComboBox()
+        self.spell_lang_combo.addItems(["en", "es", "fr", "de", "pt", "it", "ru", "ar", "nl"])
+        cur_lang = cfg.get("spell_language", "en")
+        if self.spell_lang_combo.findText(cur_lang) < 0:
+            self.spell_lang_combo.addItem(cur_lang)
+        self.spell_lang_combo.setCurrentText(cur_lang)
+        self.spell_lang_combo.setToolTip("Dictionary language used by spell checker.")
+        form.addRow("Dictionary language:", self.spell_lang_combo)
+
+        self.custom_dict_edit = QLineEdit()
+        self.custom_dict_edit.setPlaceholderText("Comma-separated words (e.g. FlickerView, PySide6)")
+        self.custom_dict_edit.setText(", ".join(cfg.get("custom_dictionary", []) or []))
+        self.custom_dict_edit.setToolTip("Words saved here will never be flagged as misspelled.")
+        form.addRow("Custom dictionary:", self.custom_dict_edit)
+
         self._section(form, "Session")
 
         self.save_zoom = QCheckBox()
@@ -1823,6 +2038,12 @@ class SettingsDialog(QDialog):
             "edit_trigger": self.edit_trigger.currentText(),
             "confirm_delete": self.confirm_delete.isChecked(),
             "auto_remove_empty_rows": self.auto_remove_empty.isChecked(),
+            "spell_check": self.spell_check_cb.isChecked(),
+            "spell_autocorrect": self.spell_autocorrect_cb.isChecked(),
+            "spell_language": self.spell_lang_combo.currentText().strip() or "en",
+            "custom_dictionary": [
+                w.strip() for w in self.custom_dict_edit.text().split(",") if w.strip()
+            ],
             "save_zoom": self.save_zoom.isChecked(),
             "default_sort_col": self.default_sort_col.value(),
             "default_sort_desc": self.default_sort_desc.isChecked(),
@@ -2039,7 +2260,8 @@ class RichCellEditor(QTextEdit):
     and live auto-expanding height while typing."""
 
     def __init__(self, parent=None, on_show_toolbar=None, on_context_menu=None,
-                 on_content_resized=None):
+                 on_content_resized=None, get_spell_engine=None,
+                 is_spell_enabled=None, is_autocorrect_enabled=None):
         super().__init__(parent)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -2047,8 +2269,16 @@ class RichCellEditor(QTextEdit):
         self._on_show_toolbar = on_show_toolbar
         self._on_context_menu = on_context_menu
         self._on_content_resized = on_content_resized
+        self._get_spell_engine = get_spell_engine
+        self._is_spell_enabled = is_spell_enabled
+        self._is_autocorrect_enabled = is_autocorrect_enabled
         self._default_fg = "#e6e8eb"
         self._edit_index = QModelIndex()
+        self._highlighter = SpellHighlighter(
+            self.document(),
+            get_spell_engine=self._get_spell_engine,
+            is_enabled=self._is_spell_enabled,
+        )
         self.document().contentsChanged.connect(self._notify_content_resized)
 
     def _notify_content_resized(self):
@@ -2192,7 +2422,33 @@ class RichCellEditor(QTextEdit):
                     self.toggle_highlight_default(); return
                 if key == Qt.Key_L:
                     self.toggle_checklist(); return
+        if (not (mods & (Qt.ControlModifier | Qt.AltModifier))
+                and ev.text() in (" ", ".", ",", "!", "?", ";", ":")):
+            self._try_autocorrect_before_cursor()
         super().keyPressEvent(ev)
+
+    def _try_autocorrect_before_cursor(self):
+        if not self._is_autocorrect_enabled or not self._is_autocorrect_enabled():
+            return
+        if not self._is_spell_enabled or not self._is_spell_enabled():
+            return
+        eng = self._get_spell_engine() if self._get_spell_engine else None
+        if eng is None:
+            return
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return
+        probe = QTextCursor(cursor)
+        probe.select(QTextCursor.WordUnderCursor)
+        word = probe.selectedText()
+        if not word or not _WORD_TOKEN_RE.fullmatch(word):
+            return
+        corr = eng.autocorrect_word(word)
+        if corr and corr != word:
+            fmt = probe.charFormat()
+            probe.beginEditBlock()
+            probe.insertText(corr, fmt)
+            probe.endEditBlock()
 
     def toggle_highlight_default(self):
         cur_bg = self.currentCharFormat().background()
@@ -2223,7 +2479,8 @@ class GridDelegate(QStyledItemDelegate):
     def __init__(self, get_grid_cfg, get_sel_cfg, get_wrap_cfg=None,
                  get_newline_key=None, on_enter_commit=None,
                  on_show_toolbar=None, on_editor_context=None,
-                 on_editor_resized=None):
+                 on_editor_resized=None, get_spell_engine=None,
+                 is_spell_enabled=None, is_autocorrect_enabled=None):
         super().__init__()
         self._get_grid_cfg = get_grid_cfg
         self._get_sel_cfg = get_sel_cfg
@@ -2233,9 +2490,34 @@ class GridDelegate(QStyledItemDelegate):
         self._on_show_toolbar = on_show_toolbar
         self._on_editor_context = on_editor_context
         self._on_editor_resized = on_editor_resized
+        self._get_spell_engine = get_spell_engine
+        self._is_spell_enabled = is_spell_enabled
+        self._is_autocorrect_enabled = is_autocorrect_enabled
         self._editing_index = QModelIndex()
 
-    def _draw_modern_doc(self, painter, doc, default_fg, clip_rect):
+    def _draw_wave_underline(self, painter, x1, x2, y):
+        if x2 - x1 < 2.0:
+            return
+        path = QPainterPath(QPointF(x1, y))
+        step = 3.0
+        amp = 1.25
+        cur = x1
+        up = True
+        while cur < x2:
+            nxt = min(x2, cur + step)
+            mid = (cur + nxt) * 0.5
+            cy = y - amp if up else y + amp
+            path.quadTo(QPointF(mid, cy), QPointF(nxt, y))
+            cur = nxt
+            up = not up
+        pen = QPen(QColor("#ef4444"), 1.35)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(pen)
+        painter.drawPath(path)
+
+    def _draw_modern_doc(self, painter, doc, default_fg, clip_rect, spell_eng=None):
         """Render smooth rounded-pill highlights and typographically centered underline/strikethrough."""
         painter.save()
         painter.setClipRect(clip_rect)
@@ -2351,6 +2633,38 @@ class GridDelegate(QStyledItemDelegate):
                 sy = ly + ascent - (xh * 0.52)
                 painter.drawLine(QPointF(lx, sy), QPointF(lx + lw, sy))
 
+        if spell_eng is not None:
+            for b_idx in range(doc.blockCount()):
+                block = doc.findBlockByNumber(b_idx)
+                if not block.isValid():
+                    continue
+                layout = block.layout()
+                if layout is None:
+                    continue
+                b_pos = layout.position()
+                b_txt = block.text()
+                for w_start, w_len, _ in spell_eng.find_misspelled_spans(b_txt):
+                    w_end = w_start + w_len
+                    pos = w_start
+                    while pos < w_end:
+                        line = layout.lineForTextPosition(pos)
+                        if not line.isValid():
+                            break
+                        l_start = line.textStart()
+                        l_end = l_start + line.textLength()
+                        s_start = max(w_start, l_start)
+                        s_end = min(w_end, l_end)
+                        if s_end <= s_start:
+                            pos = l_end + 1
+                            continue
+                        x1, _ = line.cursorToX(s_start)
+                        x2, _ = line.cursorToX(s_end)
+                        if x2 < x1:
+                            x1, x2 = x2, x1
+                        wy = b_pos.y() + line.y() + line.ascent() + max(2.2, under_offset)
+                        self._draw_wave_underline(painter, b_pos.x() + x1, b_pos.x() + x2, wy)
+                        pos = l_end
+
         painter.restore()
 
     def createEditor(self, parent, option, index):
@@ -2362,6 +2676,9 @@ class GridDelegate(QStyledItemDelegate):
             on_show_toolbar=self._on_show_toolbar,
             on_context_menu=self._on_editor_context,
             on_content_resized=self._on_editor_resized,
+            get_spell_engine=self._get_spell_engine,
+            is_spell_enabled=self._is_spell_enabled,
+            is_autocorrect_enabled=self._is_autocorrect_enabled,
         )
         editor._edit_index = index
         editor.setFont(opt.font)
@@ -2469,8 +2786,20 @@ class GridDelegate(QStyledItemDelegate):
         self.initStyleOption(opt, index)
         text = opt.text
         is_md = has_markdown_formatting(text)
+        is_hdr_row = False
+        try:
+            m = index.model()
+            src_row = m.mapToSource(index).row() if hasattr(m, "mapToSource") else index.row()
+            src_m = m.sourceModel() if hasattr(m, "sourceModel") else m
+            is_hdr_row = bool(getattr(src_m, "_is_header_row", lambda r: False)(src_row))
+        except Exception:
+            is_hdr_row = False
 
-        if wrap or is_md:
+        spell_on = bool(self._is_spell_enabled and self._is_spell_enabled()) and not is_hdr_row
+        spell_eng = self._get_spell_engine() if (spell_on and self._get_spell_engine) else None
+        has_typos = bool(spell_eng and text and spell_eng.find_misspelled_spans(text))
+
+        if wrap or is_md or has_typos:
             opt.text = ""
             opt.textElideMode = Qt.ElideNone
             style = opt.widget.style() if opt.widget else QApplication.style()
@@ -2486,7 +2815,7 @@ class GridDelegate(QStyledItemDelegate):
                     fg = (brush.color() if isinstance(brush, QBrush)
                           else opt.palette.color(cg, QPalette.Text))
                 text_rect = opt.rect.adjusted(6, 4, -6, -4)
-                if is_md:
+                if is_md or has_typos:
                     inner_rect = text_rect.adjusted(3, 0, -3, 0)
                     doc = QTextDocument()
                     doc.setDefaultFont(opt.font)
@@ -2494,7 +2823,8 @@ class GridDelegate(QStyledItemDelegate):
                     doc.setDefaultStyleSheet(f"body, div, p, span {{ color: {fg.name()}; }}")
                     if wrap:
                         doc.setTextWidth(max(10, inner_rect.width()))
-                    doc.setHtml(f'<div style="color:{fg.name()};">{md_to_html(text, default_fg=fg.name())}</div>')
+                    html_body = md_to_html(text, default_fg=fg.name()) if is_md else html.escape(text).replace("\n", "<br/>")
+                    doc.setHtml(f'<div style="color:{fg.name()};">{html_body}</div>')
                     doc_h = doc.size().height()
                     dy = 0
                     if opt.displayAlignment & Qt.AlignVCenter:
@@ -2504,7 +2834,8 @@ class GridDelegate(QStyledItemDelegate):
                     painter.translate(inner_rect.left(), inner_rect.top() + dy)
                     self._draw_modern_doc(
                         painter, doc, fg,
-                        QRect(-3, 0, inner_rect.width() + 6, inner_rect.height())
+                        QRect(-3, 0, inner_rect.width() + 6, inner_rect.height()),
+                        spell_eng=spell_eng,
                     )
                 else:
                     painter.setFont(opt.font)
@@ -3161,6 +3492,10 @@ class ExcelViewer(QMainWindow):
         sb.addPermanentWidget(self._zoom_group)
 
         self._toast = Toast(self)
+        self._spell_engine = SpellEngine(
+            lang=self.config.get("spell_language", "en"),
+            custom_words=self.config.get("custom_dictionary", []),
+        )
         self._active_editor = None
         self._md_bar = MarkdownFormatBar(
             self,
@@ -3210,7 +3545,10 @@ class ExcelViewer(QMainWindow):
             self._on_cell_enter_commit,
             self._show_markdown_toolbar_for_editor,
             self._editor_context_menu,
-            self._on_editor_content_resized)
+            self._on_editor_content_resized,
+            get_spell_engine=lambda: self._spell_engine,
+            is_spell_enabled=lambda: bool(self.config.get("spell_check", True)),
+            is_autocorrect_enabled=lambda: bool(self.config.get("spell_autocorrect", False)))
         self._grid_delegate.closeEditor.connect(self._hide_markdown_toolbar)
         self.view.setItemDelegate(self._grid_delegate)
         self.frozen_view.setItemDelegate(self._grid_delegate)
@@ -4970,9 +5308,85 @@ class ExcelViewer(QMainWindow):
             self.mark_dirty()
             self._apply_wrap()
 
+    def _toggle_spell_check(self, checked=None):
+        val = (not bool(self.config.get("spell_check", True))) if checked is None else bool(checked)
+        self.config["spell_check"] = val
+        save_config(self.config)
+        if hasattr(self, "view"):
+            self.view.viewport().update()
+        if hasattr(self, "frozen_view"):
+            self.frozen_view.viewport().update()
+        fw = QApplication.focusWidget()
+        if isinstance(fw, RichCellEditor) and hasattr(fw, "_highlighter"):
+            fw._highlighter.rehighlight()
+        self._toast.show_msg(f"Auto spell check {'on' if val else 'off'}", color="#555")
+
+    def _add_word_to_dictionary(self, word, editor=None):
+        w = (word or "").strip()
+        if not w:
+            return
+        self._spell_engine.add_to_dictionary(w)
+        cur_list = list(self.config.get("custom_dictionary", []) or [])
+        if w.lower() not in {x.lower() for x in cur_list}:
+            cur_list.append(w)
+            self.config["custom_dictionary"] = cur_list
+            save_config(self.config)
+        if editor is not None and hasattr(editor, "_highlighter"):
+            editor._highlighter.rehighlight()
+        self.view.viewport().update()
+        self.frozen_view.viewport().update()
+        self._toast.show_msg(f'Added "{w}" to dictionary', color="#555")
+
+    def _ignore_spell_word(self, word, editor=None):
+        w = (word or "").strip()
+        if not w:
+            return
+        self._spell_engine.ignore_word(w)
+        if editor is not None and hasattr(editor, "_highlighter"):
+            editor._highlighter.rehighlight()
+        self.view.viewport().update()
+        self.frozen_view.viewport().update()
+
     def _editor_context_menu(self, editor, global_pos):
         self._active_editor = editor
         menu = QMenu(self)
+
+        # Windows Notepad-style spelling suggestions at top if right-clicked on a typo
+        if self.config.get("spell_check", True) and self._spell_engine is not None:
+            local_pos = editor.viewport().mapFromGlobal(global_pos)
+            click_cur = editor.cursorForPosition(local_pos)
+            click_cur.select(QTextCursor.WordUnderCursor)
+            word = click_cur.selectedText()
+            if word and _WORD_TOKEN_RE.fullmatch(word) and not self._spell_engine.is_correct(word):
+                suggs = self._spell_engine.suggestions(word, limit=5)
+                if suggs:
+                    for s in suggs:
+                        act = menu.addAction(s)
+                        f = act.font()
+                        f.setBold(True)
+                        act.setFont(f)
+                        def _replace_with(checked=False, rep=s, c=QTextCursor(click_cur)):
+                            fmt = c.charFormat()
+                            c.beginEditBlock()
+                            c.insertText(rep, fmt)
+                            c.endEditBlock()
+                            if hasattr(editor, "_highlighter"):
+                                editor._highlighter.rehighlight()
+                        act.triggered.connect(_replace_with)
+                else:
+                    no_act = menu.addAction("No spelling suggestions")
+                    no_act.setEnabled(False)
+                menu.addSeparator()
+                menu.addAction(
+                    f'Add "{word}" to Dictionary',
+                    lambda checked=False, w=word: self._add_word_to_dictionary(w, editor),
+                )
+                menu.addAction(
+                    f'Ignore "{word}"',
+                    lambda checked=False, w=word: self._ignore_spell_word(w, editor),
+                )
+                menu.addSeparator()
+
         self._build_menu_markdown_strip(menu, target_editor=editor)
         menu.addSeparator()
         menu.addAction("Undo", editor.undo)
@@ -4982,11 +5396,67 @@ class ExcelViewer(QMainWindow):
         menu.addAction("Copy", editor.copy)
         menu.addAction("Paste", editor.paste)
         menu.addAction("Select All", editor.selectAll)
+        menu.addSeparator()
+        sc_act = menu.addAction("Auto Spell Check")
+        sc_act.setCheckable(True)
+        sc_act.setChecked(bool(self.config.get("spell_check", True)))
+        sc_act.triggered.connect(self._toggle_spell_check)
         menu.exec(global_pos)
+
+    def _replace_cell_typo(self, proxy_index, start, length, replacement):
+        proxy = self.view.model()
+        if not proxy or not proxy_index.isValid():
+            return
+        src = proxy.mapToSource(proxy_index)
+        m = proxy.sourceModel()
+        r, c = src.row(), src.column()
+        if r >= len(m.sheet.rows) or c >= len(m.sheet.rows[r]):
+            return
+        raw = str(m.sheet.rows[r][c] or "")
+        if start < 0 or start + length > len(raw):
+            return
+        updated = raw[:start] + replacement + raw[start + length:]
+        m.setData(src, updated, Qt.EditRole)
+        self._apply_wrap()
+        self.view.viewport().update()
+        self.frozen_view.viewport().update()
 
     # ---------------------------------------------------------- context menus
     def _cell_context_menu(self, pos):
         menu = QMenu(self)
+
+        # Windows Notepad-style spelling suggestions at top if cell has misspelled words
+        idx = self.view.indexAt(pos)
+        if idx.isValid() and self.config.get("spell_check", True) and self._spell_engine is not None:
+            raw_txt = str(idx.data(Qt.EditRole) or idx.data(Qt.DisplayRole) or "")
+            typos = self._spell_engine.find_misspelled_spans(raw_txt)
+            if typos:
+                w_start, w_len, word = typos[0]
+                suggs = self._spell_engine.suggestions(word, limit=5)
+                if suggs:
+                    for s in suggs:
+                        act = menu.addAction(s)
+                        f = act.font()
+                        f.setBold(True)
+                        act.setFont(f)
+                        act.triggered.connect(
+                            lambda checked=False, ix=idx, st=w_start, ln=w_len, rep=s:
+                                self._replace_cell_typo(ix, st, ln, rep)
+                        )
+                else:
+                    no_act = menu.addAction("No spelling suggestions")
+                    no_act.setEnabled(False)
+                menu.addSeparator()
+                menu.addAction(
+                    f'Add "{word}" to Dictionary',
+                    lambda checked=False, w=word: self._add_word_to_dictionary(w),
+                )
+                menu.addAction(
+                    f'Ignore "{word}"',
+                    lambda checked=False, w=word: self._ignore_spell_word(w),
+                )
+                menu.addSeparator()
+
         self._build_menu_markdown_strip(menu, target_editor=None)
         menu.addSeparator()
         # Edit group
@@ -4996,6 +5466,11 @@ class ExcelViewer(QMainWindow):
         menu.addSeparator()
         # Cell group
         menu.addAction("Clear cell content", self._clear_selection)
+        menu.addSeparator()
+        sc_act = menu.addAction("Auto Spell Check")
+        sc_act.setCheckable(True)
+        sc_act.setChecked(bool(self.config.get("spell_check", True)))
+        sc_act.triggered.connect(self._toggle_spell_check)
         menu.addSeparator()
         # Row group
         menu.addAction("Add row at end", self._add_row)
@@ -6131,6 +6606,9 @@ class ExcelViewer(QMainWindow):
                 self.wrap_btn.blockSignals(True)
                 self.wrap_btn.setChecked(bool(self.config.get("wrap_text", False)))
                 self.wrap_btn.blockSignals(False)
+            if hasattr(self, "_spell_engine") and self._spell_engine is not None:
+                self._spell_engine.set_language(self.config.get("spell_language", "en"))
+                self._spell_engine.sync_custom_words(self.config.get("custom_dictionary", []))
             self._apply_shortcuts()
             self._apply_theme()
             self._apply_row_height()
@@ -6166,6 +6644,9 @@ class ExcelViewer(QMainWindow):
             self.wrap_btn.blockSignals(True)
             self.wrap_btn.setChecked(bool(self.config.get("wrap_text", False)))
             self.wrap_btn.blockSignals(False)
+        if hasattr(self, "_spell_engine") and self._spell_engine is not None:
+            self._spell_engine.set_language(self.config.get("spell_language", "en"))
+            self._spell_engine.sync_custom_words(self.config.get("custom_dictionary", []))
         self._apply_shortcuts()
         self._apply_theme()
         self._apply_row_height()
