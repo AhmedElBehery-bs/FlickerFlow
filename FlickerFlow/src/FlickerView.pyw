@@ -68,8 +68,8 @@ try:
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
                                QFontDatabase, QAction, QPen, QPainter,
                                QPainterPath, QIcon, QPalette, QFontMetrics, QFontMetricsF, QPixmap,
-                               QTextDocument, QTextCursor, QTextCharFormat, QAbstractTextDocumentLayout,
-                               QSyntaxHighlighter)
+                               QTextDocument, QTextCursor, QTextCharFormat, QTextBlockFormat,
+                               QTextOption, QAbstractTextDocumentLayout, QSyntaxHighlighter)
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QTableView, QTabBar, QWidget, QVBoxLayout,
@@ -351,6 +351,12 @@ LUCIDE_ICONS = {
     "chevron_down": (
         '<path d="m6 9 6 6 6-6"/>'
     ),
+    "minus": (
+        '<line x1="5" x2="19" y1="12" y2="12"/>'
+    ),
+    "plus": (
+        '<line x1="12" x2="12" y1="5" y2="19"/><line x1="5" x2="19" y1="12" y2="12"/>'
+    ),
     "bold": (
         '<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>'
     ),
@@ -435,30 +441,97 @@ def _rgba(hex_color, alpha):
 
 
 # ============================================================
-# SPELL CHECK ENGINE & WYSIWYG WAVY UNDERLINE HIGHLIGHTER
+# SPELL CHECK ENGINE (HUNSPELL / SPYLLS + MULTI-LANGUAGE)
 # ============================================================
+try:
+    from spylls.hunspell import Dictionary as _HunspellDict
+except Exception:
+    _HunspellDict = None
+
 try:
     from spellchecker import SpellChecker as _PySpellChecker
 except Exception:
     _PySpellChecker = None
 
-_WORD_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z'’]*[A-Za-z]\b|\b[A-Za-z]\b")
+# Unicode-aware word tokenizer (supports Latin, Accented Latin, Arabic, Cyrillic, etc.)
+_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*", re.UNICODE)
 _SKIP_SPAN_RE = re.compile(
     r'https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.-]+|'
     r'==\[#[0-9a-fA-F]{3,8}\]|<[^>]+>|`[^`\n]+`|\b\w+_\w+\b'
 )
+_RTL_CHAR_RE = re.compile(r'[\u0590-\u08FF\uFB1D-\uFEFF]')
+_ARABIC_TASHKEEL_RE = re.compile(r'[\u064B-\u065F\u0670\u0640]')
+
+
+def is_rtl_text(text) -> bool:
+    """Return True if text contains right-to-left script characters (Arabic, Hebrew, Persian, etc.)."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_RTL_CHAR_RE.search(text))
+
+
+def _normalize_arabic(word: str) -> str:
+    w = _ARABIC_TASHKEEL_RE.sub("", word)
+    w = re.sub(r'[أإآٱ]', 'ا', w)
+    w = w.replace('ى', 'ي').replace('ؤ', 'ء').replace('ئ', 'ء')
+    return w
+
+SUPPORTED_SPELL_LANGUAGES = [
+    ("en", "English (en)"),
+    ("ar", "العربية — Arabic (ar)"),
+    ("es", "Español — Spanish (es)"),
+    ("fr", "Français — French (fr)"),
+    ("de", "Deutsch — German (de)"),
+    ("pt", "Português — Portuguese (pt)"),
+    ("it", "Italiano — Italian (it)"),
+    ("ru", "Русский — Russian (ru)"),
+    ("nl", "Nederlands — Dutch (nl)"),
+    ("tr", "Türkçe — Turkish (tr)"),
+    ("pl", "Polski — Polish (pl)"),
+    ("sv", "Svenska — Swedish (sv)"),
+    ("uk", "Українська — Ukrainian (uk)"),
+    ("el", "Ελληνικά — Greek (el)"),
+    ("hi", "हिन्दी — Hindi (hi)"),
+    ("id", "Bahasa Indonesia (id)"),
+    ("vi", "Tiếng Việt — Vietnamese (vi)"),
+]
 
 _BUILTIN_COMMON_WORDS = {
-    "timestamp", "timestamps", "filename", "filenames", "filepath",
-    "checkbox", "checkboxes", "checklist", "checklists", "markdown",
-    "dropdown", "tooltip", "tooltips", "toolbar", "config", "configs",
-    "autosave", "subtask", "subtasks", "metadata", "changelog",
-    "workflow", "workflows", "username", "usernames", "dataset", "datasets",
+    "app", "apps", "ui", "ux", "gui", "cli", "api", "apis", "sdk", "os",
+    "sync", "syncs", "syncing", "synced", "unsynced", "autosave", "autosaved",
+    "autofit", "autofitting", "autocorrect", "spellcheck", "spellchecker",
+    "wysiwyg", "markdown", "emoji", "emojis", "gif", "gifs", "svg", "svgs",
+    "png", "jpg", "jpeg", "webp", "pdf", "pdfs", "csv", "xlsx", "json", "xml",
+    "exe", "installer", "config", "configs", "preset", "presets",
+    "hotkey", "hotkeys", "shortcut", "shortcuts", "plugin", "plugins",
+    "addon", "addons", "widget", "widgets", "modal", "modals", "popup", "popups",
+    "tooltip", "tooltips", "toolbar", "toolbars", "sidebar", "sidebars",
+    "navbar", "scrollbar", "scrollbars", "viewport", "dropdown", "dropdowns",
+    "checkbox", "checkboxes", "checklist", "checklists", "todo", "todos",
+    "subtask", "subtasks", "kanban", "roadmap", "sprint", "milestone",
+    "deadline", "assignee", "onboarding", "dashboard", "analytics",
+    "workflow", "changelog", "metadata", "dataset", "timestamp", "timestamps",
+    "filename", "filepath", "username", "passcode", "login", "logout", "signup",
+    "online", "offline", "wifi", "localhost", "url", "urls", "uri", "uris",
+    "http", "https", "hyperlink", "bookmark", "bookmarks", "screenshot",
+    "screenshots", "webcam", "smartphone", "laptop", "tablet", "pixel", "pixels",
+    "frontend", "backend", "fullstack", "repo", "repos", "commit", "commits",
+    "debug", "debugging", "refactor", "refactoring", "async", "await",
+    "boolean", "regex", "rgb", "rgba", "hex", "cpu", "gpu", "ram", "ssd", "usb",
+    "blog", "vlog", "podcast", "crypto", "blockchain", "unarchive", "rehighlight",
 }
 
 
+def _get_dict_search_dirs():
+    dirs = [HERE / "dictionaries"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass) / "dictionaries")
+    return dirs
+
+
 class SpellEngine:
-    """Fast cached spell-checker backed by pyspellchecker + custom dictionary."""
+    """Multi-language Hunspell (spylls) spell-checker with automatic pyspellchecker fallback."""
 
     def __init__(self, lang="en", custom_words=None):
         self._lang = lang or "en"
@@ -468,26 +541,65 @@ class SpellEngine:
         self._session_ignored = set()
         self._cache = {}
         self._suggest_cache = {}
+        self._hunspell = None
         self._sc = None
+        self._extra_hunspells = {}
+        self._extra_scs = {}
         self._init_checker(self._lang)
 
+    def _find_hunspell_base(self, lang):
+        candidates = [lang]
+        if lang == "en":
+            candidates.extend(["en_US", "en_GB"])
+        elif lang == "ar":
+            candidates.extend(["ar_EG", "ar_SA"])
+        elif lang == "es":
+            candidates.extend(["es_ES", "es_MX"])
+        elif lang == "fr":
+            candidates.extend(["fr_FR"])
+        elif lang == "de":
+            candidates.extend(["de_DE"])
+        elif lang == "pt":
+            candidates.extend(["pt_BR", "pt_PT"])
+        for d in _get_dict_search_dirs():
+            if not d.is_dir():
+                continue
+            for code in candidates:
+                dic_p = d / f"{code}.dic"
+                aff_p = d / f"{code}.aff"
+                if dic_p.is_file() and aff_p.is_file():
+                    return str(d / code)
+        return None
+
     def _init_checker(self, lang):
-        self._lang = lang or "en"
+        self._lang = (lang or "en").strip()
         self._cache.clear()
         self._suggest_cache.clear()
-        if _PySpellChecker is None:
-            self._sc = None
-            return
-        try:
-            self._sc = _PySpellChecker(language=self._lang)
-            if self._custom:
-                self._sc.word_frequency.load_words(list(self._custom))
-        except Exception:
-            self._sc = None
+        self._hunspell = None
+        self._sc = None
+
+        # 1. Try full Hunspell dictionary via spylls (300k+ morphological forms)
+        if _HunspellDict is not None:
+            base = self._find_hunspell_base(self._lang)
+            if base:
+                try:
+                    self._hunspell = _HunspellDict.from_files(base)
+                    return
+                except Exception:
+                    self._hunspell = None
+
+        # 2. Fallback to pyspellchecker if installed for this language
+        if _PySpellChecker is not None:
+            try:
+                self._sc = _PySpellChecker(language=self._lang)
+                if self._custom:
+                    self._sc.word_frequency.load_words(list(self._custom))
+            except Exception:
+                self._sc = None
 
     def set_language(self, lang):
-        if (lang or "en") != self._lang:
-            self._init_checker(lang or "en")
+        if (lang or "en").strip() != self._lang:
+            self._init_checker((lang or "en").strip())
 
     def sync_custom_words(self, words):
         self._custom = set(_BUILTIN_COMMON_WORDS) | {
@@ -521,66 +633,145 @@ class SpellEngine:
         self._session_ignored.add(w)
         self._cache[w] = True
 
+    def _get_script_checker(self, token):
+        """Auto-route tokens by script (e.g. Arabic -> 'ar', Cyrillic -> 'ru', Latin -> primary)."""
+        ch = token[0]
+        code = ord(ch)
+        target_lang = None
+        if 0x0600 <= code <= 0x06FF or 0x0750 <= code <= 0x08FF:
+            target_lang = "ar"
+        elif 0x0400 <= code <= 0x04FF:
+            target_lang = "ru"
+        elif 0x0370 <= code <= 0x03FF:
+            target_lang = "el"
+        elif 0x0900 <= code <= 0x097F:
+            target_lang = "hi"
+        elif "a" <= ch.lower() <= "z" and self._lang not in ("en", "es", "fr", "de", "pt", "it", "nl", "tr", "pl", "sv", "id", "vi"):
+            target_lang = "en"
+
+        if not target_lang or target_lang == self._lang:
+            return self._hunspell, self._sc
+
+        if target_lang not in self._extra_hunspells and target_lang not in self._extra_scs:
+            hs, sc = None, None
+            if _HunspellDict is not None:
+                base = self._find_hunspell_base(target_lang)
+                if base:
+                    try:
+                        hs = _HunspellDict.from_files(base)
+                    except Exception:
+                        hs = None
+            if hs is None and _PySpellChecker is not None:
+                try:
+                    sc = _PySpellChecker(language=target_lang)
+                except Exception:
+                    sc = None
+            self._extra_hunspells[target_lang] = hs
+            self._extra_scs[target_lang] = sc
+
+        return self._extra_hunspells.get(target_lang), self._extra_scs.get(target_lang)
+
+    def _lookup_in_pair(self, hs, sc, token):
+        if hs is not None:
+            try:
+                if hs.lookup(token):
+                    return True
+            except Exception:
+                pass
+        if sc is not None:
+            try:
+                if len(sc.unknown([token.lower()])) == 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _lookup_raw(self, token):
+        hs, sc = self._get_script_checker(token)
+        if hs is None and sc is None:
+            return True
+        if self._lookup_in_pair(hs, sc, token):
+            return True
+        # Arabic normalization fallback (strips tashkeel & normalizes hamza/alef/ya)
+        if _RTL_CHAR_RE.search(token):
+            norm_ar = _normalize_arabic(token)
+            if norm_ar and norm_ar != token and self._lookup_in_pair(hs, sc, norm_ar):
+                return True
+        return False
+
     def is_correct(self, word):
-        if self._sc is None:
+        if self._hunspell is None and self._sc is None:
             return True
         if not word or len(word) <= 1:
             return True
-        # Skip ALL-CAPS acronyms (e.g. NASA, API, HTML), words with digits, or camelCase/PascalCase
-        if word.isupper() or any(ch.isdigit() for ch in word):
+        if any(ch.isdigit() for ch in word):
             return True
-        if any(ch.isupper() for ch in word[1:]):
+        if any("A" <= ch <= "Z" for ch in word) and word.isupper():
             return True
-        lw = word.lower().replace("’", "'")
-        if lw.endswith("'s") and len(lw) > 3:
-            lw = lw[:-2]
+        if len(word) > 2 and any("a" <= ch <= "z" for ch in word[:1]) and any("A" <= ch <= "Z" for ch in word[1:]):
+            return True
+
+        norm = word.replace("’", "'")
+        lw = norm.lower()
         if lw in self._custom or lw in self._session_ignored:
             return True
-        hit = self._cache.get(lw)
+        hit = self._cache.get(norm)
         if hit is not None:
             return hit
-        ok = len(self._sc.unknown([lw])) == 0
-        self._cache[lw] = ok
+
+        ok = self._lookup_raw(norm)
+        if not ok and norm != lw:
+            ok = self._lookup_raw(lw)
+        if not ok and lw.endswith("'s") and len(lw) > 3:
+            base = lw[:-2]
+            ok = (base in self._custom) or self._lookup_raw(base)
+
+        self._cache[norm] = ok
         return ok
 
     def suggestions(self, word, limit=5):
-        if self._sc is None or not word:
+        if not word:
             return []
-        lw = word.lower()
-        if lw in self._suggest_cache:
-            return self._suggest_cache[lw][:limit]
+        key = word.lower()
+        if key in self._suggest_cache:
+            return self._suggest_cache[key][:limit]
+        hs, sc = self._get_script_checker(word)
         res = []
-        try:
-            cands = self._sc.candidates(lw)
-            if cands:
-                ranked = sorted(
-                    cands,
-                    key=lambda c: (-self._sc.word_frequency[c], abs(len(c) - len(lw))),
-                )
-                if word[0].isupper():
-                    ranked = [c.capitalize() for c in ranked]
-                res = ranked[:8]
-        except Exception:
-            res = []
-        self._suggest_cache[lw] = res
+        if hs is not None:
+            try:
+                res = list(hs.suggest(word))[:8]
+            except Exception:
+                res = []
+        elif sc is not None:
+            try:
+                cands = sc.candidates(key)
+                if cands:
+                    ranked = sorted(
+                        cands,
+                        key=lambda c: (-sc.word_frequency[c], abs(len(c) - len(key))),
+                    )
+                    if word[0].isupper():
+                        ranked = [c.capitalize() for c in ranked]
+                    res = ranked[:8]
+            except Exception:
+                res = []
+        self._suggest_cache[key] = res
         return res[:limit]
 
     def autocorrect_word(self, word):
-        if self._sc is None or self.is_correct(word):
+        if (self._hunspell is None and self._sc is None) or self.is_correct(word):
             return None
-        try:
-            corr = self._sc.correction(word.lower())
-            if not corr or corr.lower() == word.lower():
-                return None
-            if word.istitle():
-                return corr.capitalize()
-            return corr
-        except Exception:
+        suggs = self.suggestions(word, limit=1)
+        if not suggs:
             return None
+        corr = suggs[0]
+        if corr.lower() == word.lower():
+            return None
+        return corr
 
     def find_misspelled_spans(self, text):
         """Return [(start, length, word), ...] for misspelled words in text."""
-        if self._sc is None or not text:
+        if (self._hunspell is None and self._sc is None) or not text:
             return []
         skip_ranges = [(m.start(), m.end()) for m in _SKIP_SPAN_RE.finditer(text)]
         out = []
@@ -1814,12 +2005,28 @@ class SettingsDialog(QDialog):
         form.addRow("Auto-correct typos:", self.spell_autocorrect_cb)
 
         self.spell_lang_combo = QComboBox()
-        self.spell_lang_combo.addItems(["en", "es", "fr", "de", "pt", "it", "ru", "ar", "nl"])
-        cur_lang = cfg.get("spell_language", "en")
-        if self.spell_lang_combo.findText(cur_lang) < 0:
-            self.spell_lang_combo.addItem(cur_lang)
-        self.spell_lang_combo.setCurrentText(cur_lang)
-        self.spell_lang_combo.setToolTip("Dictionary language used by spell checker.")
+        self.spell_lang_combo.setEditable(True)
+        seen_codes = set()
+        for code, label in SUPPORTED_SPELL_LANGUAGES:
+            self.spell_lang_combo.addItem(label, code)
+            seen_codes.add(code.lower())
+        # Auto-discover any extra .dic/.aff files placed in src/dictionaries/
+        for d in _get_dict_search_dirs():
+            if d.is_dir():
+                for dic_file in sorted(d.glob("*.dic")):
+                    stem = dic_file.stem
+                    if (d / f"{stem}.aff").is_file() and stem.lower() not in seen_codes:
+                        self.spell_lang_combo.addItem(f"Custom ({stem})", stem)
+                        seen_codes.add(stem.lower())
+        cur_lang = (cfg.get("spell_language", "en") or "en").strip()
+        idx_found = self.spell_lang_combo.findData(cur_lang)
+        if idx_found >= 0:
+            self.spell_lang_combo.setCurrentIndex(idx_found)
+        else:
+            self.spell_lang_combo.setEditText(cur_lang)
+        self.spell_lang_combo.setToolTip(
+            "Select a language or drop any Hunspell .dic + .aff pair into the 'dictionaries' folder."
+        )
         form.addRow("Dictionary language:", self.spell_lang_combo)
 
         self.custom_dict_edit = QLineEdit()
@@ -2040,7 +2247,12 @@ class SettingsDialog(QDialog):
             "auto_remove_empty_rows": self.auto_remove_empty.isChecked(),
             "spell_check": self.spell_check_cb.isChecked(),
             "spell_autocorrect": self.spell_autocorrect_cb.isChecked(),
-            "spell_language": self.spell_lang_combo.currentText().strip() or "en",
+            "spell_language": (
+                self.spell_lang_combo.currentData()
+                if self.spell_lang_combo.currentIndex() >= 0
+                and self.spell_lang_combo.currentText() == self.spell_lang_combo.itemText(self.spell_lang_combo.currentIndex())
+                else self.spell_lang_combo.currentText().strip()
+            ) or "en",
             "custom_dictionary": [
                 w.strip() for w in self.custom_dict_edit.text().split(",") if w.strip()
             ],
@@ -2281,7 +2493,26 @@ class RichCellEditor(QTextEdit):
         )
         self.document().contentsChanged.connect(self._notify_content_resized)
 
+    def _sync_text_direction(self):
+        """Automatically switch block alignment & direction between RTL (Arabic/etc.) and LTR."""
+        doc = self.document()
+        block = doc.begin()
+        while block.isValid():
+            txt = block.text()
+            want_rtl = is_rtl_text(txt)
+            bfmt = block.blockFormat()
+            want_dir = Qt.RightToLeft if want_rtl else Qt.LeftToRight
+            want_align = (Qt.AlignRight | Qt.AlignVCenter) if want_rtl else (Qt.AlignLeft | Qt.AlignVCenter)
+            if bfmt.layoutDirection() != want_dir:
+                c = QTextCursor(block)
+                nb = QTextBlockFormat(bfmt)
+                nb.setLayoutDirection(want_dir)
+                nb.setAlignment(want_align)
+                c.setBlockFormat(nb)
+            block = block.next()
+
     def _notify_content_resized(self):
+        self._sync_text_direction()
         if self._on_content_resized is not None:
             self._on_content_resized(self)
 
@@ -2700,6 +2931,7 @@ class GridDelegate(QStyledItemDelegate):
             editor.setHtml(md_to_html(raw, default_fg=fg))
         else:
             editor.setPlainText(raw)
+        editor._sync_text_direction()
         cursor = editor.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         editor.setTextCursor(cursor)
@@ -2785,6 +3017,9 @@ class GridDelegate(QStyledItemDelegate):
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         text = opt.text
+        cell_rtl = is_rtl_text(text)
+        if cell_rtl:
+            opt.displayAlignment = (opt.displayAlignment & ~Qt.AlignLeft & ~Qt.AlignHCenter) | Qt.AlignRight
         is_md = has_markdown_formatting(text)
         is_hdr_row = False
         try:
@@ -2799,7 +3034,7 @@ class GridDelegate(QStyledItemDelegate):
         spell_eng = self._get_spell_engine() if (spell_on and self._get_spell_engine) else None
         has_typos = bool(spell_eng and text and spell_eng.find_misspelled_spans(text))
 
-        if wrap or is_md or has_typos:
+        if wrap or is_md or has_typos or cell_rtl:
             opt.text = ""
             opt.textElideMode = Qt.ElideNone
             style = opt.widget.style() if opt.widget else QApplication.style()
@@ -2815,16 +3050,23 @@ class GridDelegate(QStyledItemDelegate):
                     fg = (brush.color() if isinstance(brush, QBrush)
                           else opt.palette.color(cg, QPalette.Text))
                 text_rect = opt.rect.adjusted(6, 4, -6, -4)
-                if is_md or has_typos:
+                if is_md or has_typos or cell_rtl:
                     inner_rect = text_rect.adjusted(3, 0, -3, 0)
                     doc = QTextDocument()
                     doc.setDefaultFont(opt.font)
                     doc.setDocumentMargin(0)
-                    doc.setDefaultStyleSheet(f"body, div, p, span {{ color: {fg.name()}; }}")
+                    topt = QTextOption()
+                    if cell_rtl:
+                        topt.setTextDirection(Qt.RightToLeft)
+                        topt.setAlignment(Qt.AlignRight)
                     if wrap:
+                        topt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
                         doc.setTextWidth(max(10, inner_rect.width()))
+                    doc.setDefaultTextOption(topt)
+                    doc.setDefaultStyleSheet(f"body, div, p, span {{ color: {fg.name()}; }}")
                     html_body = md_to_html(text, default_fg=fg.name()) if is_md else html.escape(text).replace("\n", "<br/>")
-                    doc.setHtml(f'<div style="color:{fg.name()};">{html_body}</div>')
+                    dir_attr = ' dir="rtl" align="right"' if cell_rtl else ""
+                    doc.setHtml(f'<div{dir_attr} style="color:{fg.name()};">{html_body}</div>')
                     doc_h = doc.size().height()
                     dy = 0
                     if opt.displayAlignment & Qt.AlignVCenter:
@@ -3438,9 +3680,11 @@ class ExcelViewer(QMainWindow):
         self.status_label = QLabel("Ready"); sb.addWidget(self.status_label, 1)
 
         # --- zoom bar (Excel-style, bottom right) ---
-        self.zoom_out_btn = QPushButton("−")
+        self.zoom_out_btn = QToolButton()
         self.zoom_out_btn.setObjectName("zoomBtn")
         self.zoom_out_btn.setFixedSize(22, 22)
+        self.zoom_out_btn.setIconSize(QSize(13, 13))
+        self.zoom_out_btn.setCursor(Qt.PointingHandCursor)
         self.zoom_out_btn.setToolTip("Zoom out (Ctrl+-)")
         self.zoom_out_btn.clicked.connect(self.zoom_out)
 
@@ -3448,21 +3692,24 @@ class ExcelViewer(QMainWindow):
         self.zoom_slider.setObjectName("zoomSlider")
         self.zoom_slider.setRange(50, 250)
         self.zoom_slider.setValue(100)
-        self.zoom_slider.setFixedWidth(110)
+        self.zoom_slider.setFixedWidth(100)
         self.zoom_slider.setFixedHeight(22)
+        self.zoom_slider.setCursor(Qt.PointingHandCursor)
         self.zoom_slider.setToolTip("Zoom 50–250%")
-        
+
         # Ensure continuous, smooth dragging
         self.zoom_slider.setSingleStep(1)
         self.zoom_slider.setPageStep(5)
         self.zoom_slider.setTracking(True)
-        self.zoom_slider.setTickPosition(QSlider.NoTicks) # Remove default OS chunks/ticks
-        
+        self.zoom_slider.setTickPosition(QSlider.NoTicks)
+
         self.zoom_slider.valueChanged.connect(self._on_zoom_slider)
 
-        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn = QToolButton()
         self.zoom_in_btn.setObjectName("zoomBtn")
         self.zoom_in_btn.setFixedSize(22, 22)
+        self.zoom_in_btn.setIconSize(QSize(13, 13))
+        self.zoom_in_btn.setCursor(Qt.PointingHandCursor)
         self.zoom_in_btn.setToolTip("Zoom in (Ctrl+=)")
         self.zoom_in_btn.clicked.connect(self.zoom_in)
 
@@ -4218,9 +4465,10 @@ class ExcelViewer(QMainWindow):
                 border-bottom:1px solid {t['border']};
                 padding:8px; font-weight:700; font-size:{med}px; }}
             QStatusBar {{ background:{panel_qss}; color:{t['text_dim']};
-                border-top:1px solid {t['border']}; }}
-            QStatusBar::item {{ border: none; }}
-            QStatusBar QLabel {{ color:{t['text_dim']}; padding:0 6px; font-size:{small}px; }}
+                border-top:1px solid {t['border']}; font-size:{small}px; padding:2px 4px; }}
+            QStatusBar::item {{ border:none; margin:0px 2px; }}
+            QStatusBar QLabel {{ background:{t['bg']}; color:{t['text_dim']};
+                border:none; border-radius:4px; padding:2px 8px; font-size:{small}px; }}
             QScrollBar:vertical {{
                 background: transparent;
                 border: none;
@@ -4257,24 +4505,45 @@ class ExcelViewer(QMainWindow):
                 height: 0px;
             }}
             QSlider {{ border: none; background: transparent; }}
-            QSlider::groove:horizontal {{ background:{t['border']}; height:4px;
-                border-radius:2px; margin: 0px 0; }}
-            QSlider::sub-page:horizontal {{ background:{t['text_dim']}; height:4px;
-                border-radius:2px; }}
-            QSlider::add-page:horizontal {{ background:{t['border']}; height:4px;
-                border-radius:2px; }}
-            QSlider::handle:horizontal {{ background:{t['text']}; width:14px; height:14px;
-                margin:-5px 0; border-radius:7px; }}
-            QSlider::handle:horizontal:hover {{ background:{acc}; }}
+            QSlider::groove:horizontal {{ background:{t['border']}; height:3px;
+                border-radius:1px; margin:0px 6px; }}
+            QSlider::sub-page:horizontal {{ background:{acc}; height:3px;
+                border-radius:1px; margin:0px 6px; }}
+            QSlider::add-page:horizontal {{ background:{t['border']}; height:3px;
+                border-radius:1px; margin:0px 6px; }}
+            QSlider::handle:horizontal {{ background:{t['text']}; border:none;
+                width:12px; height:12px; margin:-4px -6px; border-radius:6px; }}
+            QSlider::handle:horizontal:hover {{ background:{acc}; border:none; }}
 
-            #zoomGroup {{ background: transparent; border: none; }}
-            #zoomGroup QWidget {{ background: transparent; }}
-            #zoomBtn {{ background: transparent; color: {t['text_dim']};
-                border: none; padding: 0; margin: 0;
-                font-size: {med}px; font-weight: 700; }}
-            #zoomBtn:hover {{ color: {t['text']}; }}
-            #zoomBtn:pressed {{ background: {t['text_dim']};
-                color: {t['bg']}; border-radius: 4px; }}
+            #zoomGroup {{
+                background: {t['bg']};
+                border: none;
+                border-radius: 4px;
+                padding: 0px;
+                margin: 0px;
+            }}
+            #zoomGroup QLabel {{
+                background: transparent;
+                color: {t['text_dim']};
+                font-size: {small}px;
+                font-weight: 600;
+                padding: 0px;
+                margin: 0px;
+            }}
+            #zoomBtn {{
+                background: transparent;
+                border: none;
+                border-radius: 4px;
+                min-width: 22px; max-width: 22px;
+                min-height: 22px; max-height: 22px;
+                padding: 0px; margin: 0px;
+            }}
+            #zoomBtn:hover {{ background: {t['header_bg']}; }}
+            #zoomBtn:pressed {{ background: {acc}; }}
+            #zoomSlider {{
+                min-height: 22px; max-height: 22px;
+                background: transparent;
+            }}
             #zoomPercent {{ color: {t['text_dim']}; font-size: {small}px;
                 font-weight: 600; background: transparent;
                 padding: 0; margin: 0; }}
@@ -4314,6 +4583,11 @@ class ExcelViewer(QMainWindow):
         self._update_sort_indicator()
         if hasattr(self, "_md_bar") and self._md_bar is not None:
             self._md_bar.apply_theme()
+
+        if hasattr(self, "zoom_out_btn") and self.zoom_out_btn is not None:
+            self.zoom_out_btn.setIcon(make_lucide_icon("minus", t["text_dim"], 13))
+        if hasattr(self, "zoom_in_btn") and self.zoom_in_btn is not None:
+            self.zoom_in_btn.setIcon(make_lucide_icon("plus", t["text_dim"], 13))
 
         # Render / recolor all Lucide vector icons on the ribbon
         if hasattr(self, "_toolbar"):
