@@ -8,7 +8,7 @@ multi-column sorting, editable cells, and safe atomic saves.
 
 Requires: PySide6, openpyxl
 """
-import sys, os, json, copy, datetime, shutil, traceback
+import sys, os, re, html, html.parser, json, copy, datetime, shutil, traceback, faulthandler, threading
 from pathlib import Path
 
 if getattr(sys, 'frozen', False):
@@ -16,6 +16,23 @@ if getattr(sys, 'frozen', False):
 else:
     HERE = Path(__file__).resolve().parent
 LOG = HERE / "Entry_Viewer.log"
+
+_FAULT_LOG_FH = None
+try:
+    _FAULT_LOG_FH = open(LOG, "a", encoding="utf-8", buffering=1)
+    _FAULT_LOG_FH.write(f"\n=== SESSION START {datetime.datetime.now().isoformat()} ===\n")
+    faulthandler.enable(file=_FAULT_LOG_FH, all_threads=True)
+except Exception:
+    pass
+
+
+def log_msg(msg):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(f"[{datetime.datetime.now().isoformat()}] {msg}\n")
+    except Exception:
+        pass
+
 
 def log_exc():
     try:
@@ -25,15 +42,32 @@ def log_exc():
     except Exception:
         pass
 
+
+def _global_excepthook(exc_type, exc_value, exc_tb):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(f"\n=== UNCAUGHT EXCEPTION {datetime.datetime.now().isoformat()} ===\n")
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _global_excepthook
+if hasattr(threading, "excepthook"):
+    threading.excepthook = lambda args: _global_excepthook(args.exc_type, args.exc_value, args.exc_traceback)
+
 try:
     import openpyxl
     from openpyxl.utils import get_column_letter, column_index_from_string
     from PySide6.QtCore import (Qt, QAbstractTableModel, QModelIndex,
                                 QSortFilterProxyModel, QTimer, QEvent, QRect,
-                                QByteArray, QSize)
+                                QRectF, QPointF, QByteArray, QSize,
+                                qInstallMessageHandler, QtMsgType)
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
                                QFontDatabase, QAction, QPen, QPainter,
-                               QPainterPath, QIcon, QPalette, QFontMetrics, QPixmap)
+                               QPainterPath, QIcon, QPalette, QFontMetrics, QFontMetricsF, QPixmap,
+                               QTextDocument, QTextCursor, QTextCharFormat, QAbstractTextDocumentLayout)
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QTableView, QTabBar, QWidget, QVBoxLayout,
@@ -43,7 +77,8 @@ try:
         QSizePolicy, QMenu, QColorDialog, QInputDialog, QSlider, QSizeGrip,
         QStyledItemDelegate, QStyle, QStyleOptionSlider, QStyleOptionViewItem,
         QTabWidget, QScrollArea, QFrame, QTextEdit, QMenuBar,
-        QAbstractItemDelegate, QKeySequenceEdit, QToolButton, QAbstractButton)
+        QAbstractItemDelegate, QKeySequenceEdit, QToolButton, QAbstractButton,
+        QWidgetAction, QStyleOptionHeader)
 except Exception:
     log_exc()
     try: print("Import failed. See", LOG, file=sys.stderr)
@@ -310,6 +345,37 @@ LUCIDE_ICONS = {
     "chevron_down": (
         '<path d="m6 9 6 6 6-6"/>'
     ),
+    "bold": (
+        '<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>'
+    ),
+    "italic": (
+        '<line x1="19" x2="10" y1="4" y2="4"/><line x1="14" x2="5" y1="20" y2="20"/>'
+        '<line x1="15" x2="9" y1="4" y2="20"/>'
+    ),
+    "underline": (
+        '<path d="M6 4v6a6 6 0 0 0 12 0V4"/><line x1="4" x2="20" y1="20" y2="20"/>'
+    ),
+    "strikethrough": (
+        '<path d="M16 4H9a3 3 0 0 0-2.83 4"/><path d="M14 12a4 4 0 0 1 0 8H6"/>'
+        '<line x1="4" x2="20" y1="12" y2="12"/>'
+    ),
+    "code": (
+        '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'
+    ),
+    "list_checks": (
+        '<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/>'
+        '<path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>'
+    ),
+    "highlighter": (
+        '<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>'
+    ),
+    "type_color": (
+        '<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/>'
+        '<line x1="12" x2="12" y1="4" y2="20"/>'
+    ),
+    "remove_format": (
+        '<path d="M4 7V4h16v3"/><path d="M5 20h6"/><path d="M13 4 8 20"/><path d="m15 15 5 5"/><path d="m20 15-5 5"/>'
+    ),
     "undo": (
         '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>'
     ),
@@ -360,6 +426,239 @@ def _rgba(hex_color, alpha):
     """Convert a hex color to an rgba() CSS string with the given alpha."""
     c = QColor(hex_color)
     return f"rgba({c.red()},{c.green()},{c.blue()},{alpha:.3f})"
+
+
+# ============================================================
+# MARKDOWN <-> WYSIWYG HTML CONVERTERS
+# ============================================================
+_MD_SYNTAX_RE = re.compile(
+    r'(\*\*[^*\n]+\*\*|\*[^*\n]+\*|~~[^~\n]+~~|==[^=\n]+==|`[^`\n]+`|'
+    r'<u>.*?</u>|<span\s+style="[^"]*">.*?</span>|^\s*-\s+\[[ xX]\]\s+|^\s*[-*]\s+)',
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def has_markdown_formatting(text):
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_MD_SYNTAX_RE.search(text))
+
+
+def md_to_html(text, default_fg="#e6e8eb", code_bg="rgba(255,255,255,0.08)", hl_bg="#fde047", hl_fg="#111827"):
+    """Non-recursive Markdown + inline color/highlight converter into Qt-safe HTML."""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s:
+        return ""
+
+    preserved = []
+
+    def _stash(html_snippet):
+        idx = len(preserved)
+        preserved.append(html_snippet)
+        return f"\x00STASH{idx}\x00"
+
+    def _format_inline(chunk):
+        c = html.escape(chunk)
+        c = re.sub(
+            r'`([^`\n]+)`',
+            lambda m: _stash(
+                f'<span style="font-family:Consolas,monospace;background-color:{code_bg};">'
+                f'{m.group(1)}</span>'
+            ),
+            c,
+        )
+
+        def _repl_hl(m):
+            custom_c = m.group(1)
+            body = m.group(2)
+            bg = custom_c if custom_c else hl_bg
+            qc = QColor(bg)
+            fg = "#111827" if (qc.isValid() and (0.299 * qc.red() + 0.587 * qc.green() + 0.114 * qc.blue()) > 145) else "#ffffff"
+            return f'<span style="background-color:{bg};color:{fg};">{body}</span>'
+
+        c = re.sub(r'==(?:\[(#[0-9a-fA-F]{3,8})\])?([^=\n]+)==', _repl_hl, c)
+        c = re.sub(r'\*\*([^*\n]+)\*\*', r'<b>\1</b>', c)
+        c = re.sub(r'(?<!\*)\*([^*\n]+)\*(?!\*)', r'<i>\1</i>', c)
+        c = re.sub(r'~~([^~\n]+)~~', r'<s>\1</s>', c)
+        return c
+
+    # Stash valid safe color spans and <u> tags non-recursively
+    def _stash_span(m):
+        color_val = m.group(1).strip()
+        if not re.match(r'^#[0-9a-fA-F]{3,8}$', color_val):
+            return _format_inline(m.group(2))
+        inner = _format_inline(m.group(2))
+        return _stash(f'<span style="color:{color_val};">{inner}</span>')
+
+    s = re.sub(r'<span\s+style="color:\s*([^";]+);?">(.*?)</span>', _stash_span, s, flags=re.DOTALL)
+    s = re.sub(r'<u>(.*?)</u>', lambda m: _stash(f"<u>{_format_inline(m.group(1))}</u>"), s, flags=re.DOTALL)
+
+    s = _format_inline(s)
+
+    lines = s.split("\n")
+    out_lines = []
+    for ln in lines:
+        m_chk = re.match(r'^(\s*)-\s+\[([ xX])\]\s+(.*)$', ln)
+        if m_chk:
+            indent = "&nbsp;" * (len(m_chk.group(1)) * 2)
+            box = "☑" if m_chk.group(2).lower() == "x" else "☐"
+            out_lines.append(f"{indent}{box} {m_chk.group(3)}")
+            continue
+        m_bul = re.match(r'^(\s*)[-*]\s+(.*)$', ln)
+        if m_bul:
+            indent = "&nbsp;" * (len(m_bul.group(1)) * 2)
+            out_lines.append(f"{indent}• {m_bul.group(2)}")
+            continue
+        out_lines.append(ln)
+
+    res = "<br/>".join(out_lines)
+    for idx, snippet in enumerate(preserved):
+        res = res.replace(f"\x00STASH{idx}\x00", snippet)
+    return res
+
+
+class _QtHtmlToMdParser(html.parser.HTMLParser):
+    """Pure-Python HTML-to-Markdown parser for QTextDocument.toHtml() output."""
+
+    def __init__(self, default_fg=""):
+        super().__init__(convert_charrefs=True)
+        self.default_fg = (default_fg or "").strip().lower()
+        self.in_body = False
+        self.lines = []
+        self.cur = []
+        self.stack = []
+
+    def _cur_state(self):
+        st = {"b": False, "i": False, "u": False, "s": False, "code": False, "fg": "", "bg": ""}
+        for item in self.stack:
+            for k, v in item.items():
+                if v:
+                    st[k] = v
+        return st
+
+    def _parse_style(self, style_str):
+        res = {}
+        if not style_str:
+            return res
+        for decl in style_str.split(";"):
+            if ":" not in decl:
+                continue
+            prop, val = decl.split(":", 1)
+            prop = prop.strip().lower()
+            val = val.strip()
+            if prop == "font-weight":
+                if val in ("bold", "bolder") or (val.isdigit() and int(val) >= 600):
+                    res["b"] = True
+            elif prop == "font-style" and val == "italic":
+                res["i"] = True
+            elif prop == "text-decoration":
+                if "underline" in val:
+                    res["u"] = True
+                if "line-through" in val:
+                    res["s"] = True
+            elif prop == "font-family":
+                vl = val.lower()
+                if "consolas" in vl or "courier" in vl or "monospace" in vl:
+                    res["code"] = True
+            elif prop == "color":
+                qc = QColor(val)
+                if qc.isValid() and qc.alpha() > 0:
+                    hx = qc.name().lower()
+                    if hx != self.default_fg:
+                        res["fg"] = hx
+            elif prop == "background-color":
+                qc = QColor(val)
+                if qc.isValid() and qc.alpha() > 0:
+                    res["bg"] = qc.name().lower()
+        return res
+
+    def _flush_line(self):
+        line = "".join(self.cur)
+        self.cur = []
+        if line.startswith("☐ "):
+            line = "- [ ] " + line[2:]
+        elif line.startswith("☑ "):
+            line = "- [x] " + line[2:]
+        elif line.startswith("• "):
+            line = "- " + line[2:]
+        self.lines.append(line)
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "body":
+            self.in_body = True
+            return
+        if not self.in_body:
+            return
+        if t == "br":
+            self._flush_line()
+            return
+        attr_dict = dict(attrs)
+        st = self._parse_style(attr_dict.get("style", ""))
+        if t in ("b", "strong"):
+            st["b"] = True
+        elif t in ("i", "em"):
+            st["i"] = True
+        elif t == "u":
+            st["u"] = True
+        elif t in ("s", "strike", "del"):
+            st["s"] = True
+        elif t == "code":
+            st["code"] = True
+        self.stack.append(st)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "body":
+            if self.cur:
+                self._flush_line()
+            self.in_body = False
+            return
+        if not self.in_body:
+            return
+        if t in ("p", "div", "li"):
+            self._flush_line()
+        if self.stack:
+            self.stack.pop()
+
+    def handle_data(self, data):
+        if not self.in_body or not data:
+            return
+        txt = data.replace("\r", "").replace("\n", "")
+        if not txt:
+            return
+        st = self._cur_state()
+        seg = txt
+        if st["code"] and not (st["b"] or st["i"] or st["u"] or st["s"]):
+            seg = f"`{seg}`"
+        else:
+            if st["b"]:
+                seg = f"**{seg}**"
+            if st["i"]:
+                seg = f"*{seg}*"
+            if st["s"]:
+                seg = f"~~{seg}~~"
+            if st["u"]:
+                seg = f"<u>{seg}</u>"
+            if st["bg"]:
+                seg = f"==[{st['bg']}]{seg}=="
+            if st["fg"] and not st["bg"]:
+                seg = f'<span style="color:{st["fg"]};">{seg}</span>'
+        self.cur.append(seg)
+
+
+def html_to_md(doc: QTextDocument, default_fg: str = "") -> str:
+    """Safely convert a QTextDocument into clean Markdown via pure-Python HTML parsing."""
+    if doc is None:
+        return ""
+    parser = _QtHtmlToMdParser(default_fg=default_fg)
+    parser.feed(doc.toHtml())
+    parser.close()
+    if parser.cur:
+        parser._flush_line()
+    return "\n".join(parser.lines)
 
 
 def load_config():
@@ -799,6 +1098,142 @@ class FilterProxy(QSortFilterProxyModel):
         except (ValueError, TypeError):
             pass
         return str(lv).lower() < str(rv).lower()
+
+
+# ============================================================
+# MARKDOWN FLOATING / CONTEXT TOOLBAR
+# ============================================================
+TEXT_COLOR_SWATCHES = [
+    ("Default", None),
+    ("Red", "#ef4444"),
+    ("Orange", "#f97316"),
+    ("Amber", "#eab308"),
+    ("Green", "#22c55e"),
+    ("Cyan", "#06b6d4"),
+    ("Blue", "#3b82f6"),
+    ("Purple", "#a855f7"),
+    ("Pink", "#ec4899"),
+]
+
+HIGHLIGHT_SWATCHES = [
+    ("None", None),
+    ("Yellow", "#fde047"),
+    ("Mint", "#86efac"),
+    ("Sky", "#7dd3fc"),
+    ("Lavender", "#d8b4fe"),
+    ("Peach", "#fdba74"),
+    ("Rose", "#fda4af"),
+]
+
+
+class MarkdownFormatBar(QFrame):
+    """Theme-matched floating pill toolbar for WYSIWYG Markdown formatting."""
+
+    def __init__(self, parent, get_theme, get_accent, on_action):
+        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        self._get_theme = get_theme
+        self._get_accent = get_accent
+        self._on_action = on_action
+        self.setObjectName("mdFormatBar")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(3)
+
+        self._btns = {}
+        items = [
+            ("bold", "Bold (Ctrl+B)"),
+            ("italic", "Italic (Ctrl+I)"),
+            ("underline", "Underline (Ctrl+U)"),
+            ("strikethrough", "Strikethrough (Ctrl+Shift+X)"),
+            ("code", "Inline Code (Ctrl+E)"),
+            ("list_checks", "Toggle Checklist (Ctrl+Shift+L)"),
+            ("type_color", "Font Color"),
+            ("highlighter", "Highlight Color"),
+            ("remove_format", "Clear Formatting"),
+        ]
+        for key, tip in items:
+            b = QToolButton(self)
+            b.setObjectName("mdFmtBtn")
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedSize(28, 28)
+            b.setIconSize(QSize(15, 15))
+            if key == "type_color":
+                b.clicked.connect(lambda checked=False, btn=b: self._open_swatch_menu(btn, is_highlight=False))
+            elif key == "highlighter":
+                b.clicked.connect(lambda checked=False, btn=b: self._open_swatch_menu(btn, is_highlight=True))
+            else:
+                b.clicked.connect(lambda checked=False, k=key: self._on_action(k, None))
+            lay.addWidget(b)
+            self._btns[key] = b
+
+        self.apply_theme()
+
+    def apply_theme(self):
+        t = self._get_theme()
+        acc = self._get_accent()
+        self.setStyleSheet(f"""
+            QFrame#mdFormatBar {{
+                background: {t['panel']};
+                border: 1px solid {t['border']};
+                border-radius: 14px;
+            }}
+            QToolButton#mdFmtBtn {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 0px;
+            }}
+            QToolButton#mdFmtBtn:hover {{
+                background: {t['header_bg']};
+                border-color: {acc};
+            }}
+            QToolButton#mdFmtBtn:pressed {{
+                background: {acc};
+            }}
+        """)
+        for key, btn in self._btns.items():
+            btn.setIcon(make_lucide_icon(key, t["text"], 15))
+
+    def _open_swatch_menu(self, anchor_btn, is_highlight=False):
+        t = self._get_theme()
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu {{ background:{t['panel']}; color:{t['text']}; border:1px solid {t['border']}; padding:6px; border-radius:10px; }}
+            QMenu::item {{ padding:5px 14px; border-radius:6px; }}
+            QMenu::item:selected {{ background:{t['select_bg']}; color:#ffffff; }}
+        """)
+        swatches = HIGHLIGHT_SWATCHES if is_highlight else TEXT_COLOR_SWATCHES
+        action_key = "highlight" if is_highlight else "text_color"
+        for name, hex_val in swatches:
+            pm = QPixmap(14, 14)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            if hex_val:
+                p.setBrush(QColor(hex_val))
+                p.setPen(QPen(QColor(t["border"]), 1))
+            else:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(t["text_dim"]), 1.5))
+            p.drawRoundedRect(1, 1, 12, 12, 3, 3)
+            if not hex_val:
+                p.drawLine(2, 12, 12, 2)
+            p.end()
+            act = menu.addAction(QIcon(pm), name)
+            act.triggered.connect(lambda checked=False, v=hex_val: self._on_action(action_key, v))
+
+        menu.addSeparator()
+        custom_act = menu.addAction("Custom Color…")
+        custom_act.triggered.connect(lambda: self._pick_custom(action_key))
+        menu.exec(anchor_btn.mapToGlobal(anchor_btn.rect().bottomLeft()))
+
+    def _pick_custom(self, action_key):
+        c = QColorDialog.getColor(QColor("#3b82f6"), self, "Pick Formatting Color")
+        if c.isValid():
+            self._on_action(action_key, c.name())
 
 
 # ============================================================
@@ -1407,9 +1842,125 @@ class SettingsDialog(QDialog):
         }
 
 # ============================================================
-# ROW HEADER — optionally paints the row's own background color
-# behind the row number so you can trace a row across the table.
+# ROW & COLUMN HEADERS + CORNER SELECT-ALL BUTTON
 # ============================================================
+class TableCornerButton(QAbstractButton):
+    """Top-left corner button between Column A and Row 1 with a centered
+    theme-matched circle that selects all cells when clicked."""
+
+    def __init__(self, parent, get_theme, get_accent, on_select_all):
+        super().__init__(parent)
+        self._get_theme = get_theme
+        self._get_accent = get_accent
+        self._on_select_all = on_select_all
+        self._hovered = False
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Select All (Ctrl+A)")
+        self.clicked.connect(self._on_select_all)
+
+    def enterEvent(self, ev):
+        self._hovered = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def paintEvent(self, ev):
+        t = self._get_theme()
+        acc = QColor(self._get_accent())
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        bg = QColor(t["select_bg"] if self.isDown() else (t["panel"] if self._hovered else t["header_bg"]))
+        painter.fillRect(self.rect(), bg)
+
+        # Match adjacent header gridlines
+        painter.setPen(QPen(QColor(t["border"]), 1))
+        painter.drawLine(self.rect().bottomLeft(), self.rect().bottomRight())
+        painter.drawLine(self.rect().topRight(), self.rect().bottomRight())
+
+        # Centered hollow circle matching the empty background space
+        r = min(self.width(), self.height()) * 0.16
+        r = max(3.5, min(5.5, r))
+        center = QPointF(self.width() / 2.0, self.height() / 2.0)
+        painter.setBrush(Qt.NoBrush)
+        if self._hovered or self.isDown():
+            painter.setPen(QPen(acc, 1.5))
+        else:
+            ring_c = QColor(t["header_text"])
+            ring_c.setAlpha(165)
+            painter.setPen(QPen(ring_c, 1.4))
+        painter.drawEllipse(center, r, r)
+        painter.end()
+
+
+class ColHeader(QHeaderView):
+    """Horizontal column-letter header with hover highlight feedback."""
+
+    def __init__(self, parent, get_theme, get_accent):
+        super().__init__(Qt.Horizontal, parent)
+        self._get_theme = get_theme
+        self._get_accent = get_accent
+        self._hover_sec = -1
+        self._font_px = 14
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_font_px(self, px):
+        self._font_px = max(8, int(px))
+        f = self.font()
+        f.setPixelSize(self._font_px)
+        self.setFont(f)
+        self.viewport().update()
+
+    def mouseMoveEvent(self, ev):
+        sec = self.logicalIndexAt(ev.position().toPoint())
+        if sec != self._hover_sec:
+            self._hover_sec = sec
+            self.viewport().update()
+        super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        if self._hover_sec != -1:
+            self._hover_sec = -1
+            self.viewport().update()
+        super().leaveEvent(ev)
+
+    def paintSection(self, painter, rect, logicalIndex):
+        if logicalIndex != self._hover_sec:
+            super().paintSection(painter, rect, logicalIndex)
+            return
+        t = self._get_theme()
+        acc = QColor(self._get_accent())
+        painter.save()
+        hover_bg = QColor(t["select_bg"])
+        hover_bg.setAlpha(140)
+        painter.fillRect(rect, t["header_bg"])
+        painter.fillRect(rect, hover_bg)
+
+        painter.setPen(QPen(QColor(t["border"]), 1))
+        painter.drawLine(rect.topRight(), rect.bottomRight())
+        painter.setPen(QPen(acc, 2))
+        painter.drawLine(rect.left(), rect.bottom() - 1, rect.right(), rect.bottom() - 1)
+
+        f = painter.font()
+        f.setPixelSize(self._font_px)
+        f.setBold(True)
+        painter.setFont(f)
+        painter.setPen(QColor("#ffffff" if t.get("bg", "#000") != "#ffffff" else t["text"]))
+        txt = ""
+        if self.model() is not None:
+            val = self.model().headerData(logicalIndex, Qt.Horizontal, Qt.DisplayRole)
+            txt = str(val) if val is not None else ""
+        painter.drawText(rect, Qt.AlignCenter, txt)
+        painter.restore()
+
+
 class RowHeader(QHeaderView):
     """Vertical row-number header.
     Font size is explicitly controlled via set_font_px() so it stays
@@ -1419,6 +1970,23 @@ class RowHeader(QHeaderView):
         super().__init__(Qt.Vertical, parent)
         self._get_paint_data = get_paint_data
         self._font_px = 16
+        self._hover_sec = -1
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mouseMoveEvent(self, ev):
+        sec = self.logicalIndexAt(ev.position().toPoint())
+        if sec != self._hover_sec:
+            self._hover_sec = sec
+            self.viewport().update()
+        super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        if self._hover_sec != -1:
+            self._hover_sec = -1
+            self.viewport().update()
+        super().leaveEvent(ev)
 
     def set_font_px(self, px):
         self._font_px = max(8, int(px))
@@ -1428,9 +1996,15 @@ class RowHeader(QHeaderView):
         self.viewport().update()
 
     def paintSection(self, painter, rect, logicalIndex):
+        is_hovered = (logicalIndex == self._hover_sec)
         info = None
         try:
-            info = self._get_paint_data(logicalIndex)
+            info = self._get_paint_data(logicalIndex, is_hovered)
+        except TypeError:
+            try:
+                info = self._get_paint_data(logicalIndex)
+            except Exception:
+                info = None
         except Exception:
             info = None
 
@@ -1438,23 +2012,197 @@ class RowHeader(QHeaderView):
             super().paintSection(painter, rect, logicalIndex)
             return
 
-        bg, fg, border, is_selected = info
+        bg, fg, border, is_selected, accent_bar = info
         painter.save()
         painter.fillRect(rect, bg)
         if border is not None:
             painter.setPen(border)
             painter.drawLine(rect.bottomLeft(), rect.bottomRight())
             painter.drawLine(rect.topRight(), rect.bottomRight())
+        if accent_bar is not None:
+            painter.setPen(QPen(accent_bar, 2))
+            painter.drawLine(rect.right() - 1, rect.top(), rect.right() - 1, rect.bottom())
         # Always use the explicit font size — never inherit from stale state
         f = painter.font()
         f.setPixelSize(self._font_px)
-        if is_selected:
+        if is_selected or is_hovered:
             f.setBold(True)
         painter.setFont(f)
         if fg is not None:
             painter.setPen(fg)
         painter.drawText(rect, Qt.AlignCenter, str(logicalIndex + 1))
         painter.restore()
+
+class RichCellEditor(QTextEdit):
+    """Full WYSIWYG rich-text cell editor with inline formatting shortcuts."""
+
+    def __init__(self, parent=None, on_show_toolbar=None, on_context_menu=None):
+        super().__init__(parent)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setAcceptRichText(True)
+        self._on_show_toolbar = on_show_toolbar
+        self._on_context_menu = on_context_menu
+        self._default_fg = "#e6e8eb"
+
+    def _apply_format_smart(self, fmt):
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            probe = QTextCursor(cursor)
+            probe.select(QTextCursor.WordUnderCursor)
+            if probe.selectedText().strip():
+                probe.mergeCharFormat(fmt)
+                self.mergeCurrentCharFormat(fmt)
+                return
+        self.mergeCurrentCharFormat(fmt)
+
+    def toggle_bold(self):
+        fmt = QTextCharFormat()
+        cur_w = self.currentCharFormat().fontWeight()
+        fmt.setFontWeight(QFont.Normal if cur_w >= QFont.Bold else QFont.Bold)
+        self._apply_format_smart(fmt)
+
+    def toggle_italic(self):
+        fmt = QTextCharFormat()
+        fmt.setFontItalic(not self.currentCharFormat().fontItalic())
+        self._apply_format_smart(fmt)
+
+    def toggle_underline(self):
+        fmt = QTextCharFormat()
+        fmt.setFontUnderline(not self.currentCharFormat().fontUnderline())
+        self._apply_format_smart(fmt)
+
+    def toggle_strike(self):
+        fmt = QTextCharFormat()
+        fmt.setFontStrikeOut(not self.currentCharFormat().fontStrikeOut())
+        self._apply_format_smart(fmt)
+
+    def toggle_code(self):
+        cur = self.currentCharFormat()
+        is_code = cur.hasProperty(QTextCharFormat.UserProperty + 1)
+        fmt = QTextCharFormat()
+        if is_code:
+            fmt.setFontFamily(self.font().family())
+            fmt.clearBackground()
+            fmt.clearProperty(QTextCharFormat.UserProperty + 1)
+        else:
+            fmt.setFontFamily("Consolas")
+            fmt.setBackground(QColor(255, 255, 255, 28))
+            fmt.setProperty(QTextCharFormat.UserProperty + 1, True)
+        self._apply_format_smart(fmt)
+
+    def apply_text_color(self, hex_color):
+        fmt = QTextCharFormat()
+        if hex_color:
+            fmt.setForeground(QColor(hex_color))
+            fmt.setProperty(QTextCharFormat.UserProperty + 2, hex_color)
+        else:
+            fmt.clearForeground()
+            fmt.clearProperty(QTextCharFormat.UserProperty + 2)
+        self.mergeCurrentCharFormat(fmt)
+
+    def apply_highlight(self, hex_color):
+        fmt = QTextCharFormat()
+        if hex_color:
+            qc = QColor(hex_color)
+            fmt.setBackground(qc)
+            fg = "#111827" if (0.299 * qc.red() + 0.587 * qc.green() + 0.114 * qc.blue()) > 145 else "#ffffff"
+            fmt.setForeground(QColor(fg))
+        else:
+            fmt.clearBackground()
+            fmt.clearForeground()
+        self.mergeCurrentCharFormat(fmt)
+
+    def toggle_checklist(self):
+        cursor = self.textCursor()
+        cursor.beginEditBlock()
+        block = cursor.block()
+        txt = block.text()
+        c2 = QTextCursor(block)
+        c2.movePosition(QTextCursor.StartOfBlock)
+        if txt.startswith("☐ "):
+            c2.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 2)
+            c2.insertText("☑ ")
+        elif txt.startswith("☑ "):
+            c2.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 2)
+            c2.removeSelectedText()
+        elif txt.startswith("• "):
+            c2.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 2)
+            c2.insertText("☐ ")
+        else:
+            c2.insertText("☐ ")
+        cursor.endEditBlock()
+
+    def clear_formatting(self):
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            cursor.select(QTextCursor.WordUnderCursor)
+        fmt = QTextCharFormat()
+        fmt.setFontWeight(QFont.Normal)
+        fmt.setFontItalic(False)
+        fmt.setFontUnderline(False)
+        fmt.setFontStrikeOut(False)
+        fmt.setFontFamily(self.font().family())
+        fmt.clearBackground()
+        fmt.clearForeground()
+        fmt.clearProperty(QTextCharFormat.UserProperty + 1)
+        cursor.setCharFormat(fmt)
+        self.setCurrentCharFormat(fmt)
+
+    def event(self, ev):
+        if ev.type() == QEvent.ShortcutOverride:
+            mods = ev.modifiers()
+            key = ev.key()
+            if (mods & Qt.ControlModifier) and not (mods & Qt.AltModifier):
+                if key in (Qt.Key_B, Qt.Key_I, Qt.Key_U, Qt.Key_E, Qt.Key_QuoteLeft, Qt.Key_Z, Qt.Key_Y):
+                    ev.accept()
+                    return True
+                if (mods & Qt.ShiftModifier) and key in (Qt.Key_X, Qt.Key_H, Qt.Key_L):
+                    ev.accept()
+                    return True
+        return super().event(ev)
+
+    def keyPressEvent(self, ev):
+        mods = ev.modifiers()
+        key = ev.key()
+        if (mods & Qt.ControlModifier) and not (mods & Qt.AltModifier):
+            if not (mods & Qt.ShiftModifier):
+                if key == Qt.Key_B:
+                    self.toggle_bold(); return
+                if key == Qt.Key_I:
+                    self.toggle_italic(); return
+                if key == Qt.Key_U:
+                    self.toggle_underline(); return
+                if key in (Qt.Key_E, Qt.Key_QuoteLeft):
+                    self.toggle_code(); return
+            else:
+                if key == Qt.Key_X:
+                    self.toggle_strike(); return
+                if key == Qt.Key_H:
+                    self.toggle_highlight_default(); return
+                if key == Qt.Key_L:
+                    self.toggle_checklist(); return
+        super().keyPressEvent(ev)
+
+    def toggle_highlight_default(self):
+        cur_bg = self.currentCharFormat().background()
+        if cur_bg.style() != Qt.NoBrush and cur_bg.color().isValid() and cur_bg.color().alpha() > 0:
+            self.apply_highlight(None)
+        else:
+            self.apply_highlight("#fde047")
+
+    def mouseReleaseEvent(self, ev):
+        super().mouseReleaseEvent(ev)
+        if ev.button() == Qt.LeftButton and self.textCursor().hasSelection():
+            if self._on_show_toolbar:
+                self._on_show_toolbar(self)
+
+    def contextMenuEvent(self, ev):
+        if self._on_context_menu:
+            self._on_context_menu(self, ev.globalPos())
+            return
+        super().contextMenuEvent(ev)
+
 
 class GridDelegate(QStyledItemDelegate):
     """Draws gridlines + optional selection border on top of standard
@@ -1463,32 +2211,171 @@ class GridDelegate(QStyledItemDelegate):
     normally would."""
 
     def __init__(self, get_grid_cfg, get_sel_cfg, get_wrap_cfg=None,
-                 get_newline_key=None, on_enter_commit=None):
+                 get_newline_key=None, on_enter_commit=None,
+                 on_show_toolbar=None, on_editor_context=None):
         super().__init__()
         self._get_grid_cfg = get_grid_cfg
         self._get_sel_cfg = get_sel_cfg
         self._get_wrap_cfg = get_wrap_cfg
         self._get_newline_key = get_newline_key
         self._on_enter_commit = on_enter_commit
+        self._on_show_toolbar = on_show_toolbar
+        self._on_editor_context = on_editor_context
         self._editing_index = QModelIndex()
+
+    def _draw_modern_doc(self, painter, doc, default_fg, clip_rect):
+        """Render smooth rounded-pill highlights and typographically centered underline/strikethrough."""
+        painter.save()
+        painter.setClipRect(clip_rect)
+        fmf = QFontMetricsF(doc.defaultFont())
+        strike_offset = fmf.strikeOutPos()
+        under_offset = max(2.0, fmf.underlinePos())
+        strokes = []
+        strip_ranges = []
+
+        for b_idx in range(doc.blockCount()):
+            block = doc.findBlockByNumber(b_idx)
+            if not block.isValid():
+                continue
+            layout = block.layout()
+            if layout is None:
+                continue
+            b_pos = layout.position()
+            b_doc_start = block.position()
+            b_len = max(0, block.length() - 1)
+            if b_len <= 0:
+                continue
+
+            # Build contiguous per-character style runs safely via QTextCursor
+            probe = QTextCursor(doc)
+            runs = []
+            cur_run = None
+            for i in range(b_len):
+                probe.setPosition(b_doc_start + i + 1)
+                fmt = probe.charFormat()
+                bg_b = fmt.background()
+                has_bg = (bg_b.style() != Qt.NoBrush and bg_b.color().isValid() and bg_b.color().alpha() > 0)
+                bg_c = bg_b.color() if has_bg else None
+                is_under = fmt.fontUnderline()
+                is_strike = fmt.fontStrikeOut()
+                fg_b = fmt.foreground()
+                line_c = (fg_b.color() if (fg_b.style() != Qt.NoBrush and fg_b.color().isValid() and fg_b.color().alpha() > 0)
+                          else default_fg)
+                key = (bg_c.rgba() if bg_c else 0, is_under, is_strike, line_c.rgba())
+                if cur_run and cur_run[0] == key and cur_run[2] == i:
+                    cur_run[2] = i + 1
+                else:
+                    if cur_run:
+                        runs.append(cur_run)
+                    cur_run = [key, i, i + 1, bg_c, is_under, is_strike, line_c]
+            if cur_run:
+                runs.append(cur_run)
+
+            for _, start, end, bg_c, is_under, is_strike, line_c in runs:
+                has_bg = bg_c is not None
+                if not (has_bg or is_under or is_strike):
+                    continue
+                strip_ranges.append((b_doc_start + start, end - start, has_bg, is_under, is_strike))
+                pos = start
+                while pos < end:
+                    line = layout.lineForTextPosition(pos)
+                    if not line.isValid():
+                        break
+                    l_start = line.textStart()
+                    l_end = l_start + line.textLength()
+                    s_start = max(start, l_start)
+                    s_end = min(end, l_end)
+                    if s_end <= s_start:
+                        pos = l_end + 1
+                        continue
+                    x1, _ = line.cursorToX(s_start)
+                    x2, _ = line.cursorToX(s_end)
+                    if x2 < x1:
+                        x1, x2 = x2, x1
+                    if x2 - x1 > 0.5:
+                        lx = b_pos.x() + x1
+                        ly = b_pos.y() + line.y()
+                        lw = x2 - x1
+                        lh = line.height()
+                        if has_bg:
+                            pad_x = 3.0
+                            pill = QRectF(lx - pad_x, ly + 1.5, lw + pad_x * 2.0, max(6.0, lh - 3.0))
+                            radius = min(7.0, pill.height() * 0.32)
+                            painter.setRenderHint(QPainter.Antialiasing, True)
+                            painter.setPen(Qt.NoPen)
+                            painter.setBrush(bg_c)
+                            painter.drawRoundedRect(pill, radius, radius)
+                        if is_under or is_strike:
+                            strokes.append((lx, ly, lw, lh, line.ascent(), line_c, is_under, is_strike))
+                    pos = l_end
+
+        # Explicitly clear flat backgrounds & native thin lines (clearBackground() alone is ignored by mergeCharFormat)
+        for doc_pos, length, has_bg, is_under, is_strike in strip_ranges:
+            c = QTextCursor(doc)
+            c.setPosition(doc_pos)
+            c.setPosition(doc_pos + length, QTextCursor.KeepAnchor)
+            clean_fmt = QTextCharFormat()
+            if has_bg:
+                clean_fmt.setBackground(QBrush(Qt.NoBrush))
+            if is_under:
+                clean_fmt.setFontUnderline(False)
+            if is_strike:
+                clean_fmt.setFontStrikeOut(False)
+            c.mergeCharFormat(clean_fmt)
+
+        doc.drawContents(painter, clip_rect)
+
+        xh = fmf.xHeight()
+        for lx, ly, lw, lh, ascent, line_c, is_under, is_strike in strokes:
+            pen = QPen(line_c)
+            pen.setWidthF(max(1.5, lh * 0.068))
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(pen)
+            if is_under:
+                uy = ly + ascent + under_offset
+                painter.drawLine(QPointF(lx, uy), QPointF(lx + lw, uy))
+            if is_strike:
+                sy = ly + ascent - (xh * 0.52)
+                painter.drawLine(QPointF(lx, sy), QPointF(lx + lw, sy))
+
+        painter.restore()
 
     def createEditor(self, parent, option, index):
         self._editing_index = index
-        editor = QTextEdit(parent)
-        editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        editor = RichCellEditor(
+            parent,
+            on_show_toolbar=self._on_show_toolbar,
+            on_context_menu=self._on_editor_context,
+        )
+        editor.setFont(opt.font)
+        editor.document().setDefaultFont(opt.font)
+        editor.document().setDocumentMargin(3)
+        px = opt.font.pixelSize() if opt.font.pixelSize() > 0 else max(12, opt.font.pointSize())
+        editor.setStyleSheet(f"QTextEdit {{ font-family: '{opt.font.family()}'; font-size: {px}px; padding: 2px 4px; }}")
         return editor
 
     def setEditorData(self, editor, index):
         self._editing_index = index
         text = index.model().data(index, Qt.EditRole)
-        editor.setPlainText(str(text) if text else "")
+        raw = str(text) if text else ""
+        fg = editor.palette().color(QPalette.Text).name()
+        editor._default_fg = fg
+        editor.document().setDefaultFont(editor.font())
+        if has_markdown_formatting(raw):
+            editor.setHtml(md_to_html(raw, default_fg=fg))
+        else:
+            editor.setPlainText(raw)
         cursor = editor.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         editor.setTextCursor(cursor)
 
     def setModelData(self, editor, model, index):
-        model.setData(index, editor.toPlainText(), Qt.EditRole)
+        default_fg = getattr(editor, "_default_fg", "")
+        md = html_to_md(editor.document(), default_fg=default_fg)
+        model.setData(index, md, Qt.EditRole)
 
     def eventFilter(self, editor, event):
         if event.type() == QEvent.KeyPress:
@@ -1537,13 +2424,21 @@ class GridDelegate(QStyledItemDelegate):
             self.initStyleOption(opt, index)
             if opt.text:
                 w = max(24, opt.rect.width() - 12) if opt.rect.width() > 24 else 200
-                fm = QFontMetrics(opt.font)
-                br = fm.boundingRect(
-                    QRect(0, 0, w, 100000),
-                    Qt.TextWordWrap | Qt.TextExpandTabs | Qt.AlignLeft,
-                    opt.text,
-                )
-                sh.setHeight(max(sh.height(), br.height() + 12))
+                if has_markdown_formatting(opt.text):
+                    doc = QTextDocument()
+                    doc.setDefaultFont(opt.font)
+                    doc.setDocumentMargin(0)
+                    doc.setTextWidth(w)
+                    doc.setHtml(md_to_html(opt.text))
+                    sh.setHeight(max(sh.height(), int(doc.size().height()) + 12))
+                else:
+                    fm = QFontMetrics(opt.font)
+                    br = fm.boundingRect(
+                        QRect(0, 0, w, 100000),
+                        Qt.TextWordWrap | Qt.TextExpandTabs | Qt.AlignLeft,
+                        opt.text,
+                    )
+                    sh.setHeight(max(sh.height(), br.height() + 12))
         return sh
 
     def paint(self, painter, option, index):
@@ -1554,17 +2449,18 @@ class GridDelegate(QStyledItemDelegate):
             except Exception:
                 wrap = False
 
-        if wrap:
-            opt = QStyleOptionViewItem(option)
-            self.initStyleOption(opt, index)
-            text = opt.text
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        is_md = has_markdown_formatting(text)
+
+        if wrap or is_md:
             opt.text = ""
             opt.textElideMode = Qt.ElideNone
             style = opt.widget.style() if opt.widget else QApplication.style()
             style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
             if text:
                 painter.save()
-                painter.setFont(opt.font)
                 cg = (QPalette.Normal if (opt.state & QStyle.State_Enabled)
                       else QPalette.Disabled)
                 if opt.state & QStyle.State_Selected:
@@ -1573,10 +2469,32 @@ class GridDelegate(QStyledItemDelegate):
                     brush = index.data(Qt.ForegroundRole)
                     fg = (brush.color() if isinstance(brush, QBrush)
                           else opt.palette.color(cg, QPalette.Text))
-                painter.setPen(fg)
                 text_rect = opt.rect.adjusted(6, 4, -6, -4)
-                align = opt.displayAlignment | Qt.TextWordWrap | Qt.TextExpandTabs
-                painter.drawText(text_rect, align, text)
+                if is_md:
+                    inner_rect = text_rect.adjusted(3, 0, -3, 0)
+                    doc = QTextDocument()
+                    doc.setDefaultFont(opt.font)
+                    doc.setDocumentMargin(0)
+                    doc.setDefaultStyleSheet(f"body, div, p, span {{ color: {fg.name()}; }}")
+                    if wrap:
+                        doc.setTextWidth(max(10, inner_rect.width()))
+                    doc.setHtml(f'<div style="color:{fg.name()};">{md_to_html(text, default_fg=fg.name())}</div>')
+                    doc_h = doc.size().height()
+                    dy = 0
+                    if opt.displayAlignment & Qt.AlignVCenter:
+                        dy = max(0, int((inner_rect.height() - doc_h) / 2))
+                    elif opt.displayAlignment & Qt.AlignBottom:
+                        dy = max(0, int(inner_rect.height() - doc_h))
+                    painter.translate(inner_rect.left(), inner_rect.top() + dy)
+                    self._draw_modern_doc(
+                        painter, doc, fg,
+                        QRect(-3, 0, inner_rect.width() + 6, inner_rect.height())
+                    )
+                else:
+                    painter.setFont(opt.font)
+                    painter.setPen(fg)
+                    align = opt.displayAlignment | Qt.TextWordWrap | Qt.TextExpandTabs
+                    painter.drawText(text_rect, align, text)
                 painter.restore()
         else:
             super().paint(painter, option, index)
@@ -2104,14 +3022,22 @@ class ExcelViewer(QMainWindow):
             | QAbstractItemView.AnyKeyPressed)
         self.view.setSortingEnabled(True)
         self.view.setShowGrid(True)
-        hh = self.view.horizontalHeader()
+        old_hh = self.view.horizontalHeader()
+        old_hh.setParent(None)
+        old_hh.deleteLater()
+        hh = ColHeader(
+            self.view,
+            get_theme=self._tab_theme,
+            get_accent=lambda: self.config.get("accent_color", "#3b82f6"),
+        )
+        self.view.setHorizontalHeader(hh)
         hh.setStretchLastSection(False)
         hh.setSectionsClickable(True)
         hh.setHighlightSections(False)
         hh.setContextMenuPolicy(Qt.CustomContextMenu)
         self.frozen_view.horizontalHeader().setContextMenuPolicy(Qt.CustomContextMenu)
 
-        # Custom row header so it can optionally match row colors
+        # Custom row header so it can optionally match row colors & hover
         old_vh = self.view.verticalHeader()
         old_vh.setParent(None)
         old_vh.deleteLater()
@@ -2121,6 +3047,16 @@ class ExcelViewer(QMainWindow):
         self.view.setVerticalHeader(self._row_header)
         self._row_header.setContextMenuPolicy(Qt.CustomContextMenu)
         self._row_header.customContextMenuRequested.connect(self._row_header_context_menu)
+
+        # Custom top-left corner Select-All button with centered theme circle
+        self.view.setCornerButtonEnabled(False)
+        self._corner_btn = TableCornerButton(
+            self.view,
+            get_theme=self._tab_theme,
+            get_accent=lambda: self.config.get("accent_color", "#3b82f6"),
+            on_select_all=self._select_all_cells,
+        )
+        self._corner_btn.show()
 
         # Manual 3-state sort (overrides Qt's auto-sorting)
         self.view.setSortingEnabled(False)
@@ -2202,6 +3138,14 @@ class ExcelViewer(QMainWindow):
         sb.addPermanentWidget(self._zoom_group)
 
         self._toast = Toast(self)
+        self._active_editor = None
+        self._md_bar = MarkdownFormatBar(
+            self,
+            get_theme=self._tab_theme,
+            get_accent=lambda: self.config.get("accent_color", "#3b82f6"),
+            on_action=self._apply_md_format,
+        )
+        self._md_bar.hide()
 
         self.open_btn.clicked.connect(self._open_dialog)
         self.save_btn.clicked.connect(self._save_file)
@@ -2237,7 +3181,10 @@ class ExcelViewer(QMainWindow):
             self._grid_cfg, self._sel_cfg,
             lambda: self.config.get("wrap_text", False),
             lambda: self.config.get("cell_newline_key", "Shift+Enter"),
-            self._on_cell_enter_commit)
+            self._on_cell_enter_commit,
+            self._show_markdown_toolbar_for_editor,
+            self._editor_context_menu)
+        self._grid_delegate.closeEditor.connect(self._hide_markdown_toolbar)
         self.view.setItemDelegate(self._grid_delegate)
         self.frozen_view.setItemDelegate(self._grid_delegate)
 
@@ -2638,12 +3585,33 @@ class ExcelViewer(QMainWindow):
             "width": int(self.config.get("select_border_width", 2)),
         }
 
-    def _row_header_paint_data(self, logical_index):
-        """Return (bg, fg, border, is_selected) for the row header."""
+    def _select_all_cells(self):
+        if self.view.model() is None:
+            return
+        self.view.setFocus(Qt.OtherFocusReason)
+        self.view.selectAll()
+        if hasattr(self, "_row_header"):
+            self._row_header.viewport().update()
+
+    def _sync_corner_button_geometry(self):
+        if not hasattr(self, "_corner_btn") or self._corner_btn is None:
+            return
+        vh = self.view.verticalHeader()
+        hh = self.view.horizontalHeader()
+        if vh.isVisible() and hh.isVisible():
+            self._corner_btn.setGeometry(0, 0, vh.width(), hh.height())
+            self._corner_btn.show()
+            self._corner_btn.raise_()
+        else:
+            self._corner_btn.hide()
+
+    def _row_header_paint_data(self, logical_index, is_hovered=False):
+        """Return (bg, fg, border, is_selected, accent_bar) for the row header."""
         model = self._row_header.model()
         if model is None:
             return None
         t = THEMES.get(self.config.get("theme", "midnight"), THEMES["midnight"])
+        acc = QColor(self.config.get("accent_color", "#3b82f6"))
         sel_model = self.view.selectionModel()
         is_selected = False
         if sel_model is not None:
@@ -2659,11 +3627,16 @@ class ExcelViewer(QMainWindow):
                      or t["select_bg"]
             sel_fg = (self.config.get("select_fg_override", "") or "").strip() \
                      or "#ffffff"
-            return QColor(sel_bg), QColor(sel_fg), QColor(t["border"]), True
+            return QColor(sel_bg), QColor(sel_fg), QColor(t["border"]), True, acc
+        if is_hovered:
+            hov_bg = QColor(t["select_bg"])
+            hov_bg.setAlpha(150)
+            fg_c = QColor("#ffffff" if t.get("bg", "#000") != "#ffffff" else t["text"])
+            return hov_bg, fg_c, QColor(t["border"]), False, acc
         if not self.config.get("row_header_match_row", False):
             fg_hex = (self.config.get("row_header_text_color", "") or "").strip() \
                      or t["header_text"]
-            return QColor(t["header_bg"]), QColor(fg_hex), QColor(t["border"]), False
+            return QColor(t["header_bg"]), QColor(fg_hex), QColor(t["border"]), False, None
         idx = model.index(logical_index, 0)
         bg_brush = model.data(idx, Qt.BackgroundRole)
         if bg_brush is None or not isinstance(bg_brush, QBrush):
@@ -2672,7 +3645,7 @@ class ExcelViewer(QMainWindow):
         fg_hex = (self.config.get("row_header_text_color", "") or "").strip() \
                  or t["text_dim"]
         border = QColor(t["border"])
-        return bg, QColor(fg_hex), border, False
+        return bg, QColor(fg_hex), border, False, None
 
     # ---------------------------------------------------------- theme
     def _apply_theme(self):
@@ -2687,6 +3660,8 @@ class ExcelViewer(QMainWindow):
         # reapplication (or clicking OK on Settings) from resetting it.
         if hasattr(self, "_row_header"):
             self._row_header.set_font_px(fs)
+        if hasattr(self.view.horizontalHeader(), "set_font_px"):
+            self.view.horizontalHeader().set_font_px(med)
             
         # Tab bar custom paint must use the same font size as the QSS
         if hasattr(self, "tabbar"):
@@ -2917,6 +3892,9 @@ class ExcelViewer(QMainWindow):
         self._apply_headers_visibility()
         self._apply_tab_colors()
         self._update_sort_indicator()
+        if hasattr(self, "_md_bar") and self._md_bar is not None:
+            self._md_bar.apply_theme()
+
         # Render / recolor all Lucide vector icons on the ribbon
         if hasattr(self, "_toolbar"):
             icon_px = max(15, min(17, med - 1))
@@ -2953,10 +3931,11 @@ class ExcelViewer(QMainWindow):
         self.view.setShowGrid(False)
         self.frozen_view.setShowGrid(False)
 
-        # Row header width
+        # Row header width & corner button geometry
         if hasattr(self, "_row_header"):
             rw = int(self.config.get("row_header_width", 40))
             self._row_header.setFixedWidth(rw)
+        self._sync_corner_button_geometry()
 
         # Chrome visibility
         if hasattr(self, "_toolbar"):
@@ -3240,6 +4219,7 @@ class ExcelViewer(QMainWindow):
 
     # ---------------------------------------------------------- sheet switching
     def _on_tab_changed(self, idx):
+        self._hide_markdown_toolbar()
         if 0 <= idx < len(self.sheet_order): self._switch_sheet(idx)
         self._update_tab_text_colors()
 
@@ -3473,10 +4453,18 @@ class ExcelViewer(QMainWindow):
                     continue
                 s = str(txt)
                 if wrap:
-                    br = fm.boundingRect(
-                        QRect(0, 0, col_widths[c], 100000),
-                        Qt.TextWordWrap | Qt.TextExpandTabs | Qt.AlignLeft, s)
-                    h = br.height() + 12
+                    if has_markdown_formatting(s):
+                        doc = QTextDocument()
+                        doc.setDefaultFont(hdr_font if row_is_hdr else cell_font)
+                        doc.setDocumentMargin(0)
+                        doc.setTextWidth(col_widths[c])
+                        doc.setHtml(md_to_html(s))
+                        h = int(doc.size().height()) + 12
+                    else:
+                        br = fm.boundingRect(
+                            QRect(0, 0, col_widths[c], 100000),
+                            Qt.TextWordWrap | Qt.TextExpandTabs | Qt.AlignLeft, s)
+                        h = br.height() + 12
                 elif "\n" in s:
                     h = (s.count("\n") + 1) * line_h + 12
                 else:
@@ -3520,9 +4508,250 @@ class ExcelViewer(QMainWindow):
             self._apply_wrap()
         self._update_status()
 
+    # ---------------------------------------------------------- markdown toolbar & formatting
+    def _hide_markdown_toolbar(self, editor=None, hint=None):
+        self._active_editor = None
+        if hasattr(self, "_md_bar") and self._md_bar is not None:
+            self._md_bar.hide()
+
+    def _show_markdown_toolbar_for_editor(self, editor):
+        if editor is None or not editor.isVisible():
+            return
+        self._active_editor = editor
+        self._md_bar.apply_theme()
+        self._md_bar.adjustSize()
+        sel_rect = editor.cursorRect()
+        top_left = editor.mapToGlobal(sel_rect.topLeft())
+        x = max(12, top_left.x() - 20)
+        y = max(12, top_left.y() - self._md_bar.height() - 8)
+        self._md_bar.move(x, y)
+        self._md_bar.show()
+        self._md_bar.raise_()
+
+    def _apply_md_format(self, action_key, value=None):
+        ed = self._active_editor
+        if ed is None or not isinstance(ed, RichCellEditor):
+            fw = QApplication.focusWidget()
+            if isinstance(fw, RichCellEditor):
+                ed = fw
+        if ed is None:
+            return
+        if action_key == "bold":
+            ed.toggle_bold()
+        elif action_key == "italic":
+            ed.toggle_italic()
+        elif action_key == "underline":
+            ed.toggle_underline()
+        elif action_key == "strikethrough":
+            ed.toggle_strike()
+        elif action_key == "code":
+            ed.toggle_code()
+        elif action_key == "list_checks":
+            ed.toggle_checklist()
+        elif action_key == "text_color":
+            ed.apply_text_color(value)
+        elif action_key == "highlight":
+            ed.apply_highlight(value)
+        elif action_key == "remove_format":
+            ed.clear_formatting()
+        ed.setFocus(Qt.OtherFocusReason)
+
+    def _build_menu_markdown_strip(self, menu, target_editor=None):
+        """Build a theme-matched Markdown formatting toolbar embedded inside a QMenu."""
+        t = self._tab_theme()
+        acc = self.config.get("accent_color", "#3b82f6")
+        strip = QFrame(menu)
+        strip.setStyleSheet(f"""
+            QFrame {{ background:{t['bg_alt']}; border:1px solid {t['border']}; border-radius:10px; margin:4px 6px; }}
+            QToolButton {{ background:transparent; border:1px solid transparent; border-radius:7px; padding:0px; }}
+            QToolButton:hover {{ background:{t['header_bg']}; border-color:{acc}; }}
+            QToolButton:pressed {{ background:{acc}; }}
+        """)
+        hl = QHBoxLayout(strip)
+        hl.setContentsMargins(6, 4, 6, 4)
+        hl.setSpacing(2)
+
+        def _run_fmt(act_key, val=None):
+            if target_editor is not None:
+                self._active_editor = target_editor
+                self._apply_md_format(act_key, val)
+            else:
+                self._format_selected_cells(act_key, val)
+            menu.close()
+
+        items = [
+            ("bold", "Bold (Ctrl+B)"),
+            ("italic", "Italic (Ctrl+I)"),
+            ("underline", "Underline (Ctrl+U)"),
+            ("strikethrough", "Strikethrough (Ctrl+Shift+X)"),
+            ("code", "Inline Code (Ctrl+E)"),
+            ("list_checks", "Checklist (Ctrl+Shift+L)"),
+            ("type_color", "Font Color"),
+            ("highlighter", "Highlight"),
+            ("remove_format", "Clear Formatting"),
+        ]
+        for key, tip in items:
+            b = QToolButton(strip)
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedSize(26, 26)
+            b.setIconSize(QSize(14, 14))
+            b.setIcon(make_lucide_icon(key, t["text"], 14))
+            if key == "type_color":
+                b.clicked.connect(lambda checked=False, btn=b: self._open_menu_swatch(btn, menu, target_editor, False))
+            elif key == "highlighter":
+                b.clicked.connect(lambda checked=False, btn=b: self._open_menu_swatch(btn, menu, target_editor, True))
+            else:
+                b.clicked.connect(lambda checked=False, k=key: _run_fmt(k, None))
+            hl.addWidget(b)
+
+        wa = QWidgetAction(menu)
+        wa.setDefaultWidget(strip)
+        menu.addAction(wa)
+
+    def _open_menu_swatch(self, anchor_btn, parent_menu, target_editor, is_highlight):
+        t = self._tab_theme()
+        sub = QMenu(parent_menu)
+        sub.setStyleSheet(f"""
+            QMenu {{ background:{t['panel']}; color:{t['text']}; border:1px solid {t['border']}; padding:6px; border-radius:10px; }}
+            QMenu::item {{ padding:5px 14px; border-radius:6px; }}
+            QMenu::item:selected {{ background:{t['select_bg']}; color:#ffffff; }}
+        """)
+        swatches = HIGHLIGHT_SWATCHES if is_highlight else TEXT_COLOR_SWATCHES
+        action_key = "highlight" if is_highlight else "text_color"
+
+        def _pick(val):
+            if target_editor is not None:
+                self._active_editor = target_editor
+                self._apply_md_format(action_key, val)
+            else:
+                self._format_selected_cells(action_key, val)
+            sub.close()
+            parent_menu.close()
+
+        for name, hex_val in swatches:
+            pm = QPixmap(14, 14)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            if hex_val:
+                p.setBrush(QColor(hex_val))
+                p.setPen(QPen(QColor(t["border"]), 1))
+            else:
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(t["text_dim"]), 1.5))
+            p.drawRoundedRect(1, 1, 12, 12, 3, 3)
+            if not hex_val:
+                p.drawLine(2, 12, 12, 2)
+            p.end()
+            act = sub.addAction(QIcon(pm), name)
+            act.triggered.connect(lambda checked=False, v=hex_val: _pick(v))
+
+        sub.addSeparator()
+        c_act = sub.addAction("Custom Color…")
+        def _pick_custom():
+            c = QColorDialog.getColor(QColor("#3b82f6"), self, "Pick Formatting Color")
+            if c.isValid():
+                _pick(c.name())
+        c_act.triggered.connect(_pick_custom)
+        sub.exec(anchor_btn.mapToGlobal(anchor_btn.rect().bottomLeft()))
+
+    def _format_selected_cells(self, action_key, value=None):
+        """Apply Markdown/rich formatting across all currently selected cells."""
+        proxy = self.view.model()
+        if not proxy:
+            return
+        sel = self.view.selectionModel().selectedIndexes()
+        if not sel:
+            cur = self.view.currentIndex()
+            if cur.isValid():
+                sel = [cur]
+        if not sel:
+            return
+        m = proxy.sourceModel()
+        self.push_undo()
+        self._restoring = True
+        changed = False
+        for idx in sel:
+            src = proxy.mapToSource(idx)
+            r, c = src.row(), src.column()
+            if r >= len(m.sheet.rows) or c >= len(m.sheet.rows[r]):
+                continue
+            raw = m.sheet.rows[r][c]
+            if raw is None or str(raw).strip() == "":
+                continue
+            doc = QTextDocument()
+            doc.setHtml(md_to_html(str(raw)))
+            doc_cursor = QTextCursor(doc)
+            doc_cursor.select(QTextCursor.Document)
+            if action_key == "remove_format":
+                m.sheet.rows[r][c] = doc.toPlainText()
+                changed = True
+                continue
+            fmt = QTextCharFormat()
+            if action_key == "bold":
+                fmt.setFontWeight(QFont.Bold)
+            elif action_key == "italic":
+                fmt.setFontItalic(True)
+            elif action_key == "underline":
+                fmt.setFontUnderline(True)
+            elif action_key == "strikethrough":
+                fmt.setFontStrikeOut(True)
+            elif action_key == "code":
+                fmt.setFontFamily("Consolas")
+                fmt.setProperty(QTextCharFormat.UserProperty + 1, True)
+            elif action_key == "text_color":
+                if value:
+                    fmt.setForeground(QColor(value))
+                else:
+                    fmt.clearForeground()
+            elif action_key == "highlight":
+                if value:
+                    qc = QColor(value)
+                    fmt.setBackground(qc)
+                    fg = "#111827" if (0.299 * qc.red() + 0.587 * qc.green() + 0.114 * qc.blue()) > 145 else "#ffffff"
+                    fmt.setForeground(QColor(fg))
+                else:
+                    fmt.clearBackground()
+                    fmt.clearForeground()
+            elif action_key == "list_checks":
+                txt = str(raw)
+                if txt.startswith("- [ ] "):
+                    m.sheet.rows[r][c] = "- [x] " + txt[6:]
+                elif txt.startswith("- [x] "):
+                    m.sheet.rows[r][c] = txt[6:]
+                else:
+                    m.sheet.rows[r][c] = "- [ ] " + txt
+                changed = True
+                continue
+            doc_cursor.mergeCharFormat(fmt)
+            m.sheet.rows[r][c] = html_to_md(doc)
+            changed = True
+        self._restoring = False
+        if changed:
+            m.refresh_style()
+            self.mark_dirty()
+            self._apply_wrap()
+
+    def _editor_context_menu(self, editor, global_pos):
+        self._active_editor = editor
+        menu = QMenu(self)
+        self._build_menu_markdown_strip(menu, target_editor=editor)
+        menu.addSeparator()
+        menu.addAction("Undo", editor.undo)
+        menu.addAction("Redo", editor.redo)
+        menu.addSeparator()
+        menu.addAction("Cut", editor.cut)
+        menu.addAction("Copy", editor.copy)
+        menu.addAction("Paste", editor.paste)
+        menu.addAction("Select All", editor.selectAll)
+        menu.exec(global_pos)
+
     # ---------------------------------------------------------- context menus
     def _cell_context_menu(self, pos):
         menu = QMenu(self)
+        self._build_menu_markdown_strip(menu, target_editor=None)
+        menu.addSeparator()
         # Edit group
         menu.addAction("Cut", self._on_cut)
         menu.addAction("Copy", self._on_copy)
@@ -4524,6 +5753,7 @@ class ExcelViewer(QMainWindow):
     # ---------------------------------------------------------- window events
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._sync_corner_button_geometry()
 
     def paintEvent(self, ev):
         super().paintEvent(ev)
@@ -4751,8 +5981,24 @@ class ExcelViewer(QMainWindow):
 
 
 # ============================================================
+def _qt_msg_handler(mode, context, message):
+    try:
+        lvl = {
+            QtMsgType.QtDebugMsg: "QT_DEBUG",
+            QtMsgType.QtInfoMsg: "QT_INFO",
+            QtMsgType.QtWarningMsg: "QT_WARN",
+            QtMsgType.QtCriticalMsg: "QT_CRIT",
+            QtMsgType.QtFatalMsg: "QT_FATAL",
+        }.get(mode, "QT_MSG")
+        loc = f"{context.file}:{context.line}" if getattr(context, "file", None) else ""
+        log_msg(f"{lvl} {loc}: {message}")
+    except Exception:
+        pass
+
+
 def main():
     try:
+        qInstallMessageHandler(_qt_msg_handler)
         app = QApplication(sys.argv)
         app.setApplicationName("FlickerView")
         try:
