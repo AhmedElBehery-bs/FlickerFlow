@@ -34,3 +34,6 @@ internal/
 #patch
 src/.patch_backups/
 src/patch_config.json
+src/.drop_chk_icon.png
+src/.flickerdrop_config.json
+src/.*
