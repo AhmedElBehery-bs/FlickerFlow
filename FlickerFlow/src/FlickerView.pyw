@@ -63,6 +63,7 @@ try:
     from PySide6.QtCore import (Qt, QAbstractTableModel, QModelIndex,
                                 QSortFilterProxyModel, QTimer, QEvent, QRect,
                                 QRectF, QPointF, QByteArray, QSize,
+                                QVariantAnimation, QEasingCurve,
                                 qInstallMessageHandler, QtMsgType)
     from PySide6.QtGui import (QFont, QColor, QBrush, QShortcut, QKeySequence,
                                QFontDatabase, QAction, QPen, QPainter,
@@ -2034,16 +2035,25 @@ class RowHeader(QHeaderView):
         painter.restore()
 
 class RichCellEditor(QTextEdit):
-    """Full WYSIWYG rich-text cell editor with inline formatting shortcuts."""
+    """Full WYSIWYG rich-text cell editor with inline formatting shortcuts
+    and live auto-expanding height while typing."""
 
-    def __init__(self, parent=None, on_show_toolbar=None, on_context_menu=None):
+    def __init__(self, parent=None, on_show_toolbar=None, on_context_menu=None,
+                 on_content_resized=None):
         super().__init__(parent)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setAcceptRichText(True)
         self._on_show_toolbar = on_show_toolbar
         self._on_context_menu = on_context_menu
+        self._on_content_resized = on_content_resized
         self._default_fg = "#e6e8eb"
+        self._edit_index = QModelIndex()
+        self.document().contentsChanged.connect(self._notify_content_resized)
+
+    def _notify_content_resized(self):
+        if self._on_content_resized is not None:
+            self._on_content_resized(self)
 
     def _apply_format_smart(self, fmt):
         cursor = self.textCursor()
@@ -2212,7 +2222,8 @@ class GridDelegate(QStyledItemDelegate):
 
     def __init__(self, get_grid_cfg, get_sel_cfg, get_wrap_cfg=None,
                  get_newline_key=None, on_enter_commit=None,
-                 on_show_toolbar=None, on_editor_context=None):
+                 on_show_toolbar=None, on_editor_context=None,
+                 on_editor_resized=None):
         super().__init__()
         self._get_grid_cfg = get_grid_cfg
         self._get_sel_cfg = get_sel_cfg
@@ -2221,6 +2232,7 @@ class GridDelegate(QStyledItemDelegate):
         self._on_enter_commit = on_enter_commit
         self._on_show_toolbar = on_show_toolbar
         self._on_editor_context = on_editor_context
+        self._on_editor_resized = on_editor_resized
         self._editing_index = QModelIndex()
 
     def _draw_modern_doc(self, painter, doc, default_fg, clip_rect):
@@ -2349,7 +2361,9 @@ class GridDelegate(QStyledItemDelegate):
             parent,
             on_show_toolbar=self._on_show_toolbar,
             on_context_menu=self._on_editor_context,
+            on_content_resized=self._on_editor_resized,
         )
+        editor._edit_index = index
         editor.setFont(opt.font)
         editor.document().setDefaultFont(opt.font)
         editor.document().setDocumentMargin(3)
@@ -2359,6 +2373,7 @@ class GridDelegate(QStyledItemDelegate):
 
     def setEditorData(self, editor, index):
         self._editing_index = index
+        editor._edit_index = index
         text = index.model().data(index, Qt.EditRole)
         raw = str(text) if text else ""
         fg = editor.palette().color(QPalette.Text).name()
@@ -2371,6 +2386,7 @@ class GridDelegate(QStyledItemDelegate):
         cursor = editor.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         editor.setTextCursor(cursor)
+        QTimer.singleShot(0, lambda ed=editor: ed._notify_content_resized())
 
     def setModelData(self, editor, model, index):
         default_fg = getattr(editor, "_default_fg", "")
@@ -3177,13 +3193,15 @@ class ExcelViewer(QMainWindow):
         # BackgroundRole (row colors) is preserved. Native grid is off.
         self.view.setShowGrid(False)
         self.frozen_view.setShowGrid(False)
+        self._row_height_anim = None
         self._grid_delegate = GridDelegate(
             self._grid_cfg, self._sel_cfg,
             lambda: self.config.get("wrap_text", False),
             lambda: self.config.get("cell_newline_key", "Shift+Enter"),
             self._on_cell_enter_commit,
             self._show_markdown_toolbar_for_editor,
-            self._editor_context_menu)
+            self._editor_context_menu,
+            self._on_editor_content_resized)
         self._grid_delegate.closeEditor.connect(self._hide_markdown_toolbar)
         self.view.setItemDelegate(self._grid_delegate)
         self.frozen_view.setItemDelegate(self._grid_delegate)
@@ -4509,6 +4527,73 @@ class ExcelViewer(QMainWindow):
         self._update_status()
 
     # ---------------------------------------------------------- markdown toolbar & formatting
+    def _on_editor_content_resized(self, editor):
+        if editor is None or not editor.isVisible():
+            return
+        idx = getattr(editor, "_edit_index", QModelIndex())
+        if not idx.isValid():
+            return
+        r, c = idx.row(), idx.column()
+        target_view = self.frozen_view if (self.frozen_view.isVisible() and c == 0) else self.view
+        col_w = max(24, target_view.columnWidth(c) - 10)
+        doc = editor.document()
+        doc.setTextWidth(col_w)
+        doc_h = int(doc.size().height()) + 10
+
+        base_rh = self._row_height_eff()
+        hrh_raw = int(self.config.get("header_row_height", 0))
+        base_hrh = max(16, int(round(hrh_raw * self._zoom))) if hrh_raw > 0 else base_rh
+        is_hdr = self.config.get("first_row_is_header", True)
+        min_h = base_hrh if (r == 0 and is_hdr) else base_rh
+
+        target_h = max(min_h, doc_h)
+        max_rh = int(self.config.get("max_row_height", 0))
+        if max_rh > 0:
+            max_rh_eff = max(min_h, int(round(max_rh * self._zoom)))
+            if target_h > max_rh_eff:
+                target_h = max_rh_eff
+                editor.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            else:
+                editor.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        else:
+            editor.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        cur_h = target_view.rowHeight(r)
+        if abs(target_h - cur_h) <= 1:
+            rect = target_view.visualRect(idx)
+            if rect.isValid():
+                editor.setGeometry(rect)
+            return
+
+        if getattr(self, "_row_height_anim", None) is not None:
+            try:
+                self._row_height_anim.stop()
+            except Exception:
+                pass
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(115)
+        anim.setStartValue(cur_h)
+        anim.setEndValue(target_h)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _step(val):
+            h = int(val)
+            self.view.setRowHeight(r, h)
+            if self.frozen_view.isVisible():
+                self.frozen_view.setRowHeight(r, h)
+            try:
+                if editor is not None and editor.isVisible():
+                    vrect = target_view.visualRect(idx)
+                    if vrect.isValid():
+                        editor.setGeometry(vrect)
+            except RuntimeError:
+                pass
+
+        anim.valueChanged.connect(_step)
+        anim.start()
+        self._row_height_anim = anim
+
     def _hide_markdown_toolbar(self, editor=None, hint=None):
         self._active_editor = None
         if hasattr(self, "_md_bar") and self._md_bar is not None:
